@@ -7,6 +7,7 @@ the user's clipboard so screenshots are never lost.
 from __future__ import annotations
 
 import ctypes
+import inspect
 import sys
 import threading
 import time
@@ -329,33 +330,118 @@ class NativeWindows:
                 if handle:
                     self.kernel.GlobalFree(handle)
 
-    def write_text_if_sequence(self, value: str, expected_sequence: int) -> int:
-        """Atomically verify clipboard sequence and write UTF-16 text inside one OpenClipboard lock."""
-        encoded = (value + "\x00").encode("utf-16-le")
-        handle = self.kernel.GlobalAlloc(2, len(encoded))  # GMEM_MOVEABLE
+    def _alloc_global_bytes(self, data: bytes, alloc_err: str, lock_err: str):
+        if not data:
+            raise AutomationCancelled(alloc_err)
+        handle = self.kernel.GlobalAlloc(2, len(data))  # GMEM_MOVEABLE
         if not handle:
-            raise AutomationCancelled("剪贴板写入内存不足。")
+            raise AutomationCancelled(alloc_err)
         pointer = self.kernel.GlobalLock(handle)
         if not pointer:
             self.kernel.GlobalFree(handle)
-            raise AutomationCancelled("剪贴板写入失败。")
+            raise AutomationCancelled(lock_err)
         try:
-            ctypes.memmove(pointer, encoded, len(encoded))
+            ctypes.memmove(pointer, data, len(data))
         finally:
             self.kernel.GlobalUnlock(handle)
+        return handle
+
+    def _verify_restored_in_lock(self, backup_items: list[tuple[int, bytes]]) -> bool:
+        for format_id, expected_bytes in backup_items:
+            handle = self.user.GetClipboardData(format_id)
+            size = self.kernel.GlobalSize(handle) if handle else 0
+            if not handle or size < len(expected_bytes):
+                return False
+            pointer = self.kernel.GlobalLock(handle)
+            if not pointer:
+                return False
+            try:
+                actual_bytes = ctypes.string_at(pointer, len(expected_bytes))
+            finally:
+                self.kernel.GlobalUnlock(handle)
+            if actual_bytes != expected_bytes:
+                return False
+        return True
+
+    def write_text_if_sequence(self, value: str, expected_sequence: int, backup=None) -> int:
+        """Atomically verify clipboard sequence, write UTF-16 text, and restore backup in-lock on write failure."""
+        has_backup = backup is not None
+        backup_items: list[tuple[int, bytes]] = []
+        originally_empty = False
+        if has_backup:
+            if isinstance(backup, ClipboardBackup):
+                if not backup.complete or (backup.had_content and not backup.items):
+                    raise AutomationCancelled("剪贴板包含大图或暂无法完整备份的内容，已取消粘贴以防丢失原内容。")
+                backup_items = list(backup.items)
+                originally_empty = not backup.had_content
+            else:
+                backup_items = list(backup)
+                originally_empty = not backup_items
+
+        encoded = (value + "\x00").encode("utf-16-le")
+        handle = None
+        restore_allocated: list[list] = []
         try:
+            handle = self._alloc_global_bytes(encoded, "剪贴板写入内存不足。", "剪贴板写入失败。")
+            for format_id, data in backup_items:
+                r_handle = self._alloc_global_bytes(data, "剪贴板还原内存不足。", "剪贴板还原失败。")
+                restore_allocated.append([format_id, r_handle])
+
             with self.opened_clipboard():
                 if self.sequence() != expected_sequence:
                     raise AutomationCancelled("粘贴前剪贴板已被其他程序更新，已取消粘贴。")
                 if not self.user.EmptyClipboard():
                     raise AutomationCancelled("无法更新临时剪贴板，请重试。")
-                if not self.user.SetClipboardData(13, handle):  # CF_UNICODETEXT
-                    raise AutomationCancelled("剪贴板写入失败，请重试。")
-                handle = None  # OS now owns the handle.
-                return self.sequence()
+                write_ok = False
+                try:
+                    write_ok = bool(self.user.SetClipboardData(13, handle))  # CF_UNICODETEXT
+                except Exception:
+                    write_ok = False
+                if write_ok:
+                    handle = None  # OS now owns the handle.
+                    return self.sequence()
+
+                # EmptyClipboard already succeeded while SetClipboardData failed:
+                # restore the verified backup immediately inside the same exclusive lock.
+                if not has_backup:
+                    raise AutomationCancelled("剪贴板写入失败，且无可用备份可供恢复，原剪贴板内容可能已丢失。")
+                if originally_empty:
+                    if self.user.EnumClipboardFormats(0) != 0:
+                        raise AutomationCancelled("剪贴板写入失败，且原空剪贴板状态核对异常，请手动检查剪贴板。")
+                    raise AutomationCancelled("剪贴板写入失败，已保持原空剪贴板并取消粘贴。")
+
+                restore_ok = True
+                try:
+                    for item in restore_allocated:
+                        if not self.user.SetClipboardData(item[0], item[1]):
+                            restore_ok = False
+                        else:
+                            item[1] = None  # OS now owns this restored handle.
+                    if restore_ok:
+                        restore_ok = self._verify_restored_in_lock(backup_items)
+                except Exception:
+                    restore_ok = False
+
+                if restore_ok:
+                    raise AutomationCancelled("剪贴板写入失败，已自动恢复原剪贴板内容并取消粘贴。")
+                raise AutomationCancelled("剪贴板写入失败，且原剪贴板恢复失败，请注意原剪贴板内容可能已丢失。")
         finally:
             if handle:
                 self.kernel.GlobalFree(handle)
+            for _, r_handle in restore_allocated:
+                if r_handle:
+                    self.kernel.GlobalFree(r_handle)
+
+
+def _accepts_backup_arg(fn) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return (
+        "backup" in sig.parameters
+        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    )
 
 
 def _coerce_backup(raw) -> ClipboardBackup:
@@ -618,7 +704,11 @@ class HotkeyService:
         sequence = None
         try:
             if hasattr(self.native, "write_text_if_sequence"):
-                sequence = self.native.write_text_if_sequence(value, backup_sequence)
+                write_fn = self.native.write_text_if_sequence
+                if _accepts_backup_arg(write_fn):
+                    sequence = write_fn(value, backup_sequence, backup=restore_arg)
+                else:
+                    sequence = write_fn(value, backup_sequence)
             elif hasattr(self.native, "opened_clipboard"):
                 with self.native.opened_clipboard():
                     if self.native.sequence() != backup_sequence:

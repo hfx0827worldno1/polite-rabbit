@@ -2163,5 +2163,329 @@ class HighRiskCounterExampleTests(unittest.TestCase):
             self.assertIn("回滚校验不一致", status_holder["msg"], f"Failed to detect mismatch: {prev_cmd} vs {wrong_readback}")
 
 
+class Round4ClipboardWriteFailureRecoveryTests(unittest.TestCase):
+    """Round-4 counter-example tests: real NativeWindows.write_text_if_sequence recovery on SetClipboardData failure."""
+
+    def _make_native_env(
+        self,
+        initial_formats: dict[int, bytes],
+        *,
+        fail_set_indices: set[int] | None = None,
+        fail_empty: bool = False,
+        corrupt_verify_fmt: int | None = None,
+        foreign_update_on_open: dict[int, bytes] | None = None,
+    ):
+        import ctypes
+        from polite_rabbit.win_hook import NativeWindows
+
+        state = {
+            "seq": 10,
+            "opened": False,
+            "open_count": 0,
+            "owners_live": set(),
+            "next_owner": 500,
+            "next_handle": 1000,
+            "buffers": {},          # handle -> ctypes buffer
+            "sizes": {},            # handle -> int
+            "unowned": set(),       # handles owned by caller (must be freed)
+            "locked": {},           # handle -> lock count
+            "clipboard": dict(initial_formats),  # fmt_id -> bytes
+            "clip_handles": {},     # fmt_id -> handle
+            "empty_calls": 0,
+            "set_calls": 0,
+            "double_free": 0,
+            "foreign_injected": False,
+        }
+        fail_sets = set(fail_set_indices or ())
+
+        def _alloc_internal(raw: bytes, owned_by_clip: bool = False) -> int:
+            h = state["next_handle"]
+            state["next_handle"] += 1
+            buf = ctypes.create_string_buffer(raw, len(raw))
+            state["buffers"][h] = buf
+            state["sizes"][h] = len(raw)
+            if not owned_by_clip:
+                state["unowned"].add(h)
+            return h
+
+        def _sync_clip_handles():
+            state["clip_handles"] = {
+                fmt: _alloc_internal(raw, owned_by_clip=True)
+                for fmt, raw in state["clipboard"].items()
+            }
+
+        _sync_clip_handles()
+
+        class _FakeKernel:
+            def GlobalAlloc(self, _flags, size):
+                if size <= 0:
+                    return 0
+                return _alloc_internal(b"\x00" * size, owned_by_clip=False)
+
+            def GlobalSize(self, handle):
+                return state["sizes"].get(handle, 0)
+
+            def GlobalLock(self, handle):
+                buf = state["buffers"].get(handle)
+                if buf is None:
+                    return 0
+                state["locked"][handle] = state["locked"].get(handle, 0) + 1
+                return ctypes.addressof(buf)
+
+            def GlobalUnlock(self, handle):
+                cur = state["locked"].get(handle, 0)
+                if cur > 0:
+                    state["locked"][handle] = cur - 1
+                return 1
+
+            def GlobalFree(self, handle):
+                if handle not in state["unowned"]:
+                    state["double_free"] += 1
+                    return handle
+                state["unowned"].remove(handle)
+                state["buffers"].pop(handle, None)
+                state["sizes"].pop(handle, None)
+                return 0
+
+        class _FakeUser:
+            def CreateWindowExW(self, *_a):
+                owner = state["next_owner"]
+                state["next_owner"] += 1
+                state["owners_live"].add(owner)
+                return owner
+
+            def DestroyWindow(self, owner):
+                state["owners_live"].discard(owner)
+                return 1
+
+            def OpenClipboard(self, owner):
+                if owner not in state["owners_live"] or state["opened"]:
+                    return 0
+                state["open_count"] += 1
+                if foreign_update_on_open is not None and state["open_count"] == 2 and not state["foreign_injected"]:
+                    state["foreign_injected"] = True
+                    state["clipboard"] = dict(foreign_update_on_open)
+                    _sync_clip_handles()
+                    state["seq"] += 1
+                state["opened"] = True
+                return 1
+
+            def CloseClipboard(self):
+                state["opened"] = False
+                return 1
+
+            def GetClipboardSequenceNumber(self):
+                return state["seq"]
+
+            def EnumClipboardFormats(self, prev_fmt):
+                assert state["opened"], "EnumClipboardFormats called without OpenClipboard"
+                fmts = sorted(state["clipboard"].keys())
+                if prev_fmt == 0:
+                    return fmts[0] if fmts else 0
+                try:
+                    idx = fmts.index(prev_fmt)
+                except ValueError:
+                    return 0
+                return fmts[idx + 1] if idx + 1 < len(fmts) else 0
+
+            def GetClipboardData(self, fmt):
+                assert state["opened"], "GetClipboardData called without OpenClipboard"
+                if corrupt_verify_fmt is not None and fmt == corrupt_verify_fmt and state["set_calls"] >= 2:
+                    return _alloc_internal(b"CORRUPTED_BYTES", owned_by_clip=True)
+                return state["clip_handles"].get(fmt, 0)
+
+            def EmptyClipboard(self):
+                assert state["opened"], "EmptyClipboard called without OpenClipboard"
+                state["empty_calls"] += 1
+                if fail_empty:
+                    return 0
+                state["clipboard"].clear()
+                state["clip_handles"].clear()
+                state["seq"] += 1
+                return 1
+
+            def SetClipboardData(self, fmt, handle):
+                assert state["opened"], "SetClipboardData called without OpenClipboard"
+                state["set_calls"] += 1
+                if state["set_calls"] in fail_sets:
+                    return 0
+                buf = state["buffers"].get(handle)
+                if buf is None:
+                    return 0
+                raw = bytes(buf.raw[: state["sizes"][handle]])
+                state["unowned"].discard(handle)
+                state["clipboard"][fmt] = raw
+                state["clip_handles"][fmt] = handle
+                state["seq"] += 1
+                return handle
+
+        native = NativeWindows.__new__(NativeWindows)
+        native.user = _FakeUser()
+        native.kernel = _FakeKernel()
+        native.foreground_details = lambda: (101, "WhatsApp", "WhatsApp.exe", "WinUIDesktopWin32WindowClass")
+        native.foreground = lambda: (101, "WhatsApp")
+        native.down = lambda _vk: False
+
+        class _ClipView:
+            def paste(self):
+                raw = state["clipboard"].get(13, b"")
+                return raw.decode("utf-16-le").rstrip("\x00") if raw else ""
+
+            def copy(self, _v):
+                raise AssertionError("Native path must use write_text_if_sequence, not pyperclip.copy")
+
+        return native, state, _ClipView()
+
+    def _run_paste(self, native, clip_view, text="Translated English", pasted_out=None):
+        import contextlib
+        from polite_rabbit.win_hook import HotkeyService
+
+        class _Keys:
+            class Key:
+                ctrl = "ctrl"
+
+        pasted = pasted_out if pasted_out is not None else []
+
+        class _Ctrl:
+            def pressed(self, _k):
+                return contextlib.nullcontext()
+
+            def press(self, k):
+                if k == "v":
+                    pasted.append(k)
+
+            def release(self, _k):
+                pass
+
+        cfg = Config(api_key="unit-test-key", scope="whatsapp")
+        svc = HotkeyService(
+            lambda: cfg,
+            type("_T", (), {"translate": lambda *_a: text})(),
+            lambda *_a: None,
+            lambda *_a: None,
+            composer_checker=lambda _h: (True, "101|t:Alex|a:Hi|r:0,0,1,1"),
+            native=native,
+            clipboard=clip_view,
+            controller=_Ctrl(),
+            keyboard=_Keys,
+        )
+        with patch("polite_rabbit.win_hook.time.sleep", lambda *_a, **_k: None), \
+                patch("polite_rabbit.win_hook.ctypes.set_last_error", lambda *_a: None, create=True), \
+                patch("polite_rabbit.win_hook.ctypes.get_last_error", lambda: 0, create=True):
+            svc._paste(
+                text, 101, cfg, 0,
+                require_composer=True,
+                expected_context="101|t:Alex|a:Hi|r:0,0,1,1",
+            )
+        return pasted
+
+    def test_round4_native_write_failure_restores_text_and_dib_2_of_2(self):
+        from polite_rabbit.win_hook import AutomationCancelled
+
+        text_sample = "原剪贴板中文与Emoji测试".encode("utf-16-le") + b"\x00\x00"
+        dib_sample = (
+            b"\x28\x00\x00\x00" + b"\x02\x00\x00\x00" + b"\x02\x00\x00\x00"
+            + b"\x01\x00\x18\x00" + b"\x00" * 24 + b"\x11\x22\x33\x44\x55\x66\x77\x88" * 2
+        )
+        cases = (
+            ("unicode_text", {13: text_sample}),
+            ("dib_image", {8: dib_sample}),
+            ("mixed_text_and_dib", {13: text_sample, 8: dib_sample}),
+        )
+        recovered = 0
+        for label, initial in cases:
+            native, state, clip_view = self._make_native_env(initial, fail_set_indices={1})
+            pasted = []
+            with self.assertRaises(AutomationCancelled) as ctx:
+                self._run_paste(native, clip_view, pasted_out=pasted)
+            self.assertEqual(pasted, [], label)
+            self.assertIn("已自动恢复原剪贴板内容", str(ctx.exception), label)
+            self.assertEqual(state["empty_calls"], 1, label)
+            self.assertEqual(state["clipboard"], initial, f"{label}: original clipboard lost!")
+            self.assertFalse(state["opened"], label)
+            self.assertEqual(state["owners_live"], set(), label)
+            self.assertEqual(state["unowned"], set(), f"{label}: leaked GlobalAlloc handle")
+            self.assertEqual(state["double_free"], 0, label)
+            self.assertTrue(all(v == 0 for v in state["locked"].values()), label)
+            if label in ("unicode_text", "dib_image"):
+                recovered += 1
+        self.assertEqual(recovered, 2)
+
+    def test_round4_native_write_failure_when_restore_also_fails_raises_explicit_warning(self):
+        from polite_rabbit.win_hook import AutomationCancelled
+
+        dib_sample = b"\x28\x00\x00\x00" + b"\xAB" * 52
+        # Case A: both initial write and restore SetClipboardData fail
+        native, state, clip_view = self._make_native_env({8: dib_sample}, fail_set_indices={1, 2})
+        pasted1 = []
+        with self.assertRaises(AutomationCancelled) as ctx:
+            self._run_paste(native, clip_view, pasted_out=pasted1)
+        self.assertEqual(pasted1, [])
+        self.assertIn("恢复失败", str(ctx.exception))
+        self.assertFalse(state["opened"])
+        self.assertEqual(state["owners_live"], set())
+        self.assertEqual(state["unowned"], set())
+        self.assertEqual(state["double_free"], 0)
+
+        # Case B: restore SetClipboardData returns truthy but readback verification mismatches
+        native2, state2, clip_view2 = self._make_native_env(
+            {8: dib_sample}, fail_set_indices={1}, corrupt_verify_fmt=8
+        )
+        pasted2 = []
+        with self.assertRaises(AutomationCancelled) as ctx2:
+            self._run_paste(native2, clip_view2, pasted_out=pasted2)
+        self.assertEqual(pasted2, [])
+        self.assertIn("恢复失败", str(ctx2.exception))
+        self.assertFalse(state2["opened"])
+        self.assertEqual(state2["unowned"], set())
+        self.assertEqual(state2["double_free"], 0)
+
+    def test_round4_native_write_foreign_update_and_empty_failure_preserve_clipboard(self):
+        from polite_rabbit.win_hook import AutomationCancelled
+
+        orig_text = "OriginalUserClip".encode("utf-16-le") + b"\x00\x00"
+        foreign_text = "ForeignAppUpdate".encode("utf-16-le") + b"\x00\x00"
+
+        # Case A: Foreign app updates clipboard while acquiring OpenClipboard lock
+        native, state, clip_view = self._make_native_env(
+            {13: orig_text}, foreign_update_on_open={13: foreign_text}
+        )
+        pasted_a = []
+        with self.assertRaises(AutomationCancelled) as ctx:
+            self._run_paste(native, clip_view, pasted_out=pasted_a)
+        self.assertEqual(pasted_a, [])
+        self.assertIn("已被其他程序更新", str(ctx.exception))
+        self.assertEqual(state["empty_calls"], 0)
+        self.assertEqual(state["set_calls"], 0)
+        self.assertEqual(state["clipboard"], {13: foreign_text})
+        self.assertEqual(state["unowned"], set())
+        self.assertFalse(state["opened"])
+
+        # Case B: EmptyClipboard fails -> original DIB stays untouched, no restore overwrite
+        dib_sample = b"\x28\x00\x00\x00" + b"\xCD" * 44
+        native2, state2, clip_view2 = self._make_native_env({8: dib_sample}, fail_empty=True)
+        pasted_b = []
+        with self.assertRaises(AutomationCancelled):
+            self._run_paste(native2, clip_view2, pasted_out=pasted_b)
+        self.assertEqual(pasted_b, [])
+        self.assertEqual(state2["set_calls"], 0)
+        self.assertEqual(state2["clipboard"], {8: dib_sample})
+        self.assertEqual(state2["unowned"], set())
+        self.assertFalse(state2["opened"])
+
+    def test_round4_native_write_happy_path_text_and_dib_paste_and_restore_zero_leak(self):
+        text_sample = "HappyPathOrig".encode("utf-16-le") + b"\x00\x00"
+        dib_sample = b"\x28\x00\x00\x00" + b"\xEF" * 48
+        for initial in ({13: text_sample}, {8: dib_sample}):
+            native, state, clip_view = self._make_native_env(initial)
+            pasted = self._run_paste(native, clip_view, text="Hello there!")
+            self.assertEqual(pasted, ["v"])
+            self.assertEqual(state["clipboard"], initial)
+            self.assertFalse(state["opened"])
+            self.assertEqual(state["owners_live"], set())
+            self.assertEqual(state["unowned"], set())
+            self.assertEqual(state["double_free"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
