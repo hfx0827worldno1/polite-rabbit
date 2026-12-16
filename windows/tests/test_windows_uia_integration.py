@@ -13,8 +13,10 @@ import tempfile
 import time
 import tkinter as tk
 import unittest
+import uuid
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -22,7 +24,7 @@ from polite_rabbit.autostart import is_autostart_enabled, set_autostart
 from polite_rabbit.cache import PersistentTranslationCache
 from polite_rabbit.companion import CompanionController, monitor_work_area_for_rect
 from polite_rabbit.config import Config
-from polite_rabbit.secret_store import delete_secret, load_secret, save_secret
+from polite_rabbit.secret_store import DEFAULT_CREDENTIAL_TARGET, delete_secret, load_secret, save_secret
 from polite_rabbit.translator import Translator
 from polite_rabbit.uia_reader import WhatsAppUIAReader, WindowsUIABackend
 
@@ -270,15 +272,25 @@ class WindowsCrossProcessUIAIntegrationTests(unittest.TestCase):
             set_autostart(False, value_name=test_name)
 
     def test_windows_credential_manager_roundtrip(self):
-        target = f"PoliteRabbit/ci_test_{os.getpid()}"
-        try:
-            ref = save_secret("ci-wincred-secret-value", target=target)
-            self.assertEqual(ref, f"wincred:{target}")
-            self.assertEqual(load_secret(target), "ci-wincred-secret-value")
-            delete_secret(target)
-            self.assertEqual(load_secret(target), "")
-        finally:
-            delete_secret(target)
+        prefix = f"PoliteRabbit/ci_test_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        target = f"{prefix}/key"
+        clean_env = dict(os.environ)
+        clean_env.pop("POLITE_RABBIT_USE_MEMORY_CRED", None)
+        clean_env["POLITE_RABBIT_TEST_TARGET_PREFIX"] = prefix
+        with patch.dict(os.environ, clean_env, clear=True):
+            # Guard: isolated live Windows test must refuse touching default/production credentials.
+            with self.assertRaises(PermissionError):
+                delete_secret(DEFAULT_CREDENTIAL_TARGET)
+            with self.assertRaises(PermissionError):
+                save_secret("should-not-write", target=DEFAULT_CREDENTIAL_TARGET)
+            try:
+                ref = save_secret("ci-wincred-secret-value", target=target)
+                self.assertEqual(ref, f"wincred:{target}")
+                self.assertEqual(load_secret(target), "ci-wincred-secret-value")
+                delete_secret(target)
+                self.assertEqual(load_secret(target), "")
+            finally:
+                delete_secret(target)
 
 
 if __name__ == "__main__":

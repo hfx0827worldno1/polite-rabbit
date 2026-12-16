@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import tempfile
+import uuid
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
@@ -278,18 +279,26 @@ def has_legacy_plaintext_key(path: Path | None = None) -> bool:
         return False
 
 
+def _read_existing_cred_ref(location: Path) -> str:
+    if not location.exists():
+        return ""
+    try:
+        raw = json.loads(location.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("api_key_ref"), str):
+            return raw["api_key_ref"].strip()
+    except Exception:
+        pass
+    return ""
+
+
 def migrate_legacy_plaintext_key(path: Path | None = None) -> bool:
-    """Safely migrate a legacy plaintext api_key to Windows Credential Manager after readback verify."""
+    """Safely migrate a legacy plaintext api_key to Windows Credential Manager with atomic rollback."""
     location = Path(path) if path is not None else config_path()
     if not has_legacy_plaintext_key(location):
         return False
     cfg = load_config(location)
     if not cfg.api_key.strip():
         return False
-    target = credential_target_for_path(location)
-    save_secret(cfg.api_key, target=target)
-    if load_secret(target=target) != cfg.api_key.strip():
-        raise OSError("凭据迁移回读校验失败，保留原配置未改写。")
     save_config(cfg, location)
     return True
 
@@ -297,12 +306,31 @@ def migrate_legacy_plaintext_key(path: Path | None = None) -> bool:
 def save_config(config: Config, path: Path | None = None) -> None:
     config.validate()
     location = Path(path) if path is not None else config_path()
-    target = credential_target_for_path(location)
+    base_target = credential_target_for_path(location)
+    old_ref = _read_existing_cred_ref(location)
+    old_target = target_from_ref(old_ref) if old_ref else None
     cleaned_key = config.api_key.strip()
+
+    new_target: str | None = None
     if cleaned_key:
-        cred_ref = save_secret(cleaned_key, target=target)
+        reused = False
+        if old_ref and old_target:
+            try:
+                if load_secret(old_target) == cleaned_key:
+                    cred_ref = old_ref
+                    reused = True
+            except OSError:
+                reused = False
+        if not reused:
+            new_target = f"{base_target}:{uuid.uuid4().hex[:12]}"
+            cred_ref = save_secret(cleaned_key, target=new_target)
+            if load_secret(new_target) != cleaned_key:
+                try:
+                    delete_secret(new_target)
+                except OSError:
+                    pass
+                raise OSError("凭据写入回读校验失败，已保留原配置。")
     else:
-        delete_secret(target=target)
         cred_ref = ""
 
     raw = asdict(config)
@@ -310,18 +338,37 @@ def save_config(config: Config, path: Path | None = None) -> None:
     raw.pop("api_key", None)
     raw["api_key_ref"] = cred_ref
 
-    location.parent.mkdir(parents=True, exist_ok=True)
-    # Replace atomically: an interrupted write must not truncate the old config.
-    descriptor, temporary = tempfile.mkstemp(prefix=".config-", dir=location.parent)
+    temporary: str | None = None
     try:
+        location.parent.mkdir(parents=True, exist_ok=True)
+        # Replace atomically: an interrupted write must not truncate the old config or lose old credentials.
+        descriptor, temporary = tempfile.mkstemp(prefix=".config-", dir=location.parent)
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump(raw, stream, ensure_ascii=False, indent=2)
             stream.write("\n")
         os.replace(temporary, location)
+        temporary = None
         try:
             os.chmod(location, 0o600)
         except OSError:
             pass
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    except BaseException:
+        if temporary and os.path.exists(temporary):
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+        if new_target:
+            try:
+                delete_secret(new_target)
+            except OSError:
+                pass
+        raise
+
+    # Config replacement succeeded: clean up superseded credential target (best-effort).
+    active_target = new_target if new_target else (old_target if cred_ref else None)
+    if old_target and old_target != active_target:
+        try:
+            delete_secret(old_target)
+        except OSError:
+            pass

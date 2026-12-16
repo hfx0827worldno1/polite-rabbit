@@ -587,7 +587,7 @@ class HoverCardWindow:
         self._copy_btn.configure(text="已复制", fg=WA_GREEN)
         self.window.after(1200, lambda: self._copy_btn.configure(text="复制", fg=TEXT_SECONDARY) if self.window.winfo_exists() else None)
 
-    def show(self, text: str, bubble_rect: Rect, work_area: Rect) -> Rect:
+    def show(self, text: str, bubble_rect: Rect, work_area: Rect) -> Rect | None:
         self._text = text or "翻译中…"
         self._body.configure(state="normal")
         self._body.delete("1.0", "end")
@@ -596,6 +596,10 @@ class HoverCardWindow:
         lines = min(8, max(2, int(math.ceil(max(len(self._text), 8) / 16.0))))
         desired_h = 56 + lines * 22
         rect = place_hover(bubble_rect, 280, desired_h, work_area)
+        if rect is None:
+            self.last_rect = None
+            self.hide()
+            return None
         if rect.height < desired_h or len(self._text) > 120:
             if not self._body_scroll.winfo_ismapped():
                 self._body_scroll.pack(side="right", fill="y")
@@ -733,9 +737,12 @@ class CompanionController:
         self._running = False
         self._active_session = False
         self._active_hwnd: int | None = None
+        self._chat_session_id = ""
+        self._capsule_epoch = 0
         self._poll_job = None
         self._mouse_job = None
         self._hover_candidate_id: str | None = None
+        self._active_hover_card_id: str | None = None
         self._hover_since = 0.0
         self._leave_since = 0.0
         self._capsule_state = "idle"
@@ -865,9 +872,30 @@ class CompanionController:
             self.update_config(replace(cfg, sidebar_width=clamped))
 
     def set_capsule_status(self, state: str, message: str = "") -> None:
-        self._post_ui(lambda: self._apply_capsule_status(state, message))
+        if not self._active_session or self._active_hwnd is None:
+            return
+        epoch = self._capsule_epoch
+        hwnd = self._active_hwnd
+        chat_id = self._chat_session_id
+        self._post_ui(lambda: self._apply_capsule_status(state, message, epoch, hwnd, chat_id))
 
-    def _apply_capsule_status(self, state: str, message: str) -> None:
+    def _apply_capsule_status(
+        self,
+        state: str,
+        message: str,
+        epoch: int | None = None,
+        hwnd: int | None = None,
+        chat_id: str | None = None,
+    ) -> None:
+        if epoch is not None and (
+            epoch != self._capsule_epoch
+            or hwnd != self._active_hwnd
+            or chat_id != self._chat_session_id
+        ):
+            return
+        if not self._is_session_still_foreground():
+            self.hide_chrome()
+            return
         if self._capsule_reset_job is not None:
             try:
                 self.root.after_cancel(self._capsule_reset_job)
@@ -876,18 +904,33 @@ class CompanionController:
             self._capsule_reset_job = None
         self._capsule_state = state
         self._capsule_text = message or self.get_config().idle_capsule_text
-        if not self._is_session_still_foreground():
-            self.hide_chrome()
-            return
         if self._last_composer_rect is not None and self._last_work_area is not None:
             self.capsule.show(self._capsule_text, self._capsule_state, self._last_composer_rect, self._last_work_area)
+        cb_epoch = self._capsule_epoch
+        cb_hwnd = self._active_hwnd
+        cb_chat = self._chat_session_id
         if state == "success":
-            self._capsule_reset_job = self.root.after(1500, self._reset_capsule_idle)
+            self._capsule_reset_job = self.root.after(
+                1500, lambda: self._reset_capsule_idle(cb_epoch, cb_hwnd, cb_chat)
+            )
         elif state == "failure":
-            self._capsule_reset_job = self.root.after(2200, self._reset_capsule_idle)
+            self._capsule_reset_job = self.root.after(
+                2200, lambda: self._reset_capsule_idle(cb_epoch, cb_hwnd, cb_chat)
+            )
 
-    def _reset_capsule_idle(self) -> None:
+    def _reset_capsule_idle(
+        self,
+        epoch: int | None = None,
+        hwnd: int | None = None,
+        chat_id: str | None = None,
+    ) -> None:
         self._capsule_reset_job = None
+        if epoch is not None and (
+            epoch != self._capsule_epoch
+            or hwnd != self._active_hwnd
+            or chat_id != self._chat_session_id
+        ):
+            return
         self._capsule_state = "idle"
         self._capsule_text = self.get_config().idle_capsule_text
         if not self._is_session_still_foreground():
@@ -899,6 +942,10 @@ class CompanionController:
     def hide_chrome(self) -> None:
         self._active_session = False
         self._active_hwnd = None
+        self._chat_session_id = ""
+        self._capsule_epoch += 1
+        self._capsule_state = "idle"
+        self._capsule_text = self.get_config().idle_capsule_text
         if self._capsule_reset_job is not None:
             try:
                 self.root.after_cancel(self._capsule_reset_job)
@@ -912,6 +959,7 @@ class CompanionController:
         self.hits = []
         self.highlighted_id = None
         self._hover_candidate_id = None
+        self._active_hover_card_id = None
         self._hover_since = 0.0
         self._leave_since = 0.0
         self._last_composer_rect = None
@@ -964,16 +1012,61 @@ class CompanionController:
             self.hide_chrome()
             return snap
 
+        prev_hwnd = self._active_hwnd
+        prev_chat_id = self._chat_session_id
+        prev_ids = {h.id for h in self.hits}
         self._active_session = True
         self._active_hwnd = snap.hwnd
         config = self.get_config()
         work_area = self.work_area_provider(snap.window_rect)
         self._last_work_area = work_area
 
+        cards, hits, next_sig = build_cards_from_snapshot(
+            snap,
+            read_scope=config.read_scope,
+            paused=config.paused,
+            previous_cards=self.cards,
+            model=config.model,
+            prompt_en_to_zh=config.prompt_en_to_zh,
+        )
+        new_chat_id = f"{snap.hwnd}|{snap.chat_title}"
+        next_ids = {h.id for h in hits}
+        chat_switched = (
+            (prev_hwnd is not None and prev_hwnd != snap.hwnd)
+            or (bool(prev_chat_id) and prev_chat_id != new_chat_id)
+            or (bool(prev_ids) and not next_ids)
+            or (bool(prev_ids) and bool(next_ids) and prev_ids.isdisjoint(next_ids))
+        )
+        self._chat_session_id = new_chat_id
+        if chat_switched:
+            self._cancel_pending_translations()
+            self.hover.hide()
+            self._active_hover_card_id = None
+            self._hover_candidate_id = None
+            self._hover_since = 0.0
+            self._leave_since = 0.0
+            self.highlighted_id = None
+            if self._capsule_reset_job is not None:
+                try:
+                    self.root.after_cancel(self._capsule_reset_job)
+                except Exception:
+                    pass
+                self._capsule_reset_job = None
+            self._capsule_state = "idle"
+            self._capsule_text = config.idle_capsule_text
+            self._capsule_epoch += 1
+        elif self.hover.visible and (
+            self._active_hover_card_id is None or self._active_hover_card_id not in next_ids
+        ):
+            self.hover.hide()
+            self._active_hover_card_id = None
+            self._hover_candidate_id = None
+
         if config.display_mode == "sidebar":
             placement = place_sidebar(snap.window_rect, work_area, config.sidebar_width)
             self.sidebar.show_at(placement.rect, placement.side)
             self.hover.hide()
+            self._active_hover_card_id = None
         else:
             self.sidebar.hide()
 
@@ -990,20 +1083,12 @@ class CompanionController:
             self._rate_limited_until = None
             if self.banner == "免费额度暂时限流，稍后自动恢复":
                 self.banner = None
-            for card in self.cards:
+            for card in cards:
                 if card.translation is None:
                     card.note = None
                     card.is_loading = not config.paused
             self._signature = ""
 
-        cards, hits, next_sig = build_cards_from_snapshot(
-            snap,
-            read_scope=config.read_scope,
-            paused=config.paused,
-            previous_cards=self.cards,
-            model=config.model,
-            prompt_en_to_zh=config.prompt_en_to_zh,
-        )
         self.cards = cards
         self.hits = hits
 
@@ -1028,6 +1113,7 @@ class CompanionController:
         self._repaint_sidebar()
         if next_sig != self._signature:
             self._signature = next_sig
+            self._cancel_pending_translations()
             if not config.paused:
                 self._dispatch_translations(cards, config, next_sig)
         return snap
@@ -1045,6 +1131,7 @@ class CompanionController:
         )
 
     def _dispatch_translations(self, cards: list[TranslateCard], config: Config, signature: str) -> None:
+        self._cancel_pending_translations()
         pending = [c for c in cards if c.translation is None]
         if not pending:
             return
@@ -1061,7 +1148,6 @@ class CompanionController:
             self._repaint_sidebar()
             return
 
-        self._cancel_pending_translations()
         gen = self._generation
         batch_cancel = self._cancel_event
         jobs = [(c.id, c.source) for c in pending]
@@ -1123,9 +1209,26 @@ class CompanionController:
         self._repaint_sidebar()
 
     def mouse_tick(self) -> None:
-        if not self._active_session or not self.hits or not self._is_session_still_foreground():
+        if not self._active_session or not self._is_session_still_foreground():
             self.hide_chrome()
             return
+        if not self.hits:
+            self.hover.hide()
+            self._active_hover_card_id = None
+            self._hover_candidate_id = None
+            self._hover_since = 0.0
+            self._leave_since = 0.0
+            if self.highlighted_id is not None:
+                self.highlighted_id = None
+                self._repaint_sidebar()
+            return
+        if self.hover.visible and (
+            self._active_hover_card_id is None
+            or not any(h.id == self._active_hover_card_id for h in self.hits)
+        ):
+            self.hover.hide()
+            self._active_hover_card_id = None
+            self._hover_candidate_id = None
         px, py = self.cursor_provider()
         if self.hover.contains_point(px, py):
             self._leave_since = 0.0
@@ -1147,12 +1250,14 @@ class CompanionController:
                     self._leave_since = now
                 elif now - self._leave_since >= 0.12:
                     self.hover.hide()
+                    self._active_hover_card_id = None
                     self._leave_since = 0.0
             return
 
         self._leave_since = 0.0
         if self._hover_candidate_id != hit.id:
             self.hover.hide()
+            self._active_hover_card_id = None
             self._hover_candidate_id = hit.id
             self._hover_since = now
             return
@@ -1166,15 +1271,20 @@ class CompanionController:
         config = self.get_config()
         if config.display_mode != "hover" or config.paused:
             self.hover.hide()
+            self._active_hover_card_id = None
             return
         card = next((c for c in self.cards if c.id == card_id), None)
         hit = next((h for h in self.hits if h.id == card_id), None)
         if card is None or hit is None:
+            self.hover.hide()
+            self._active_hover_card_id = None
             return
         px, py = self.cursor_provider()
         if not (hit.rect.contains(px, py) or self.hover.contains_point(px, py)):
             self.hover.hide()
+            self._active_hover_card_id = None
             return
         text = card.translation or card.note or "翻译中…"
         work_area = self.work_area_provider(hit.rect)
-        self.hover.show(text, hit.rect, work_area)
+        rect = self.hover.show(text, hit.rect, work_area)
+        self._active_hover_card_id = card_id if rect is not None else None

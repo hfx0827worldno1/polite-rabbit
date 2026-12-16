@@ -101,11 +101,26 @@ def place_sidebar(window: Rect, work_area: Rect, width: int = 320) -> SidebarPla
     )
 
 
-def place_hover(bubble: Rect, panel_width: int, panel_height: int, work_area: Rect) -> Rect:
-    """Place hover card right, else above, else below, else left/compact without overlapping."""
+def place_hover(bubble: Rect, panel_width: int, panel_height: int, work_area: Rect) -> Rect | None:
+    """Place hover card right, else above, else below, else left/compact with strictly zero overlap.
+
+    Returns None when no non-overlapping region fits inside work_area so callers can hide the hover
+    card cleanly instead of covering the original bubble.
+    """
     width = min(300, max(180, int(panel_width)), max(180, work_area.width - 16))
     max_h = max(60, work_area.height - 8)
     height = min(max(60, int(panel_height)), max_h)
+
+    def _valid(rect: Rect) -> Rect | None:
+        if rect.width < 120 or rect.height < 48:
+            return None
+        if rect.left < work_area.left or rect.right > work_area.right:
+            return None
+        if rect.top < work_area.top or rect.bottom > work_area.bottom:
+            return None
+        if rect.intersection_area(bubble) > 0:
+            return None
+        return rect
 
     room_right = work_area.right - (bubble.right + HOVER_MARGIN)
     if room_right >= min(260, width):
@@ -113,16 +128,22 @@ def place_hover(bubble: Rect, panel_width: int, panel_height: int, work_area: Re
         x = bubble.right + HOVER_MARGIN
         y = int(round(bubble.mid_y - height / 2.0))
         y = min(max(y, work_area.top + 4), max(work_area.top + 4, work_area.bottom - height - 4))
-        return Rect.from_xywh(x, y, actual_w, height)
+        cand = _valid(Rect.from_xywh(x, y, actual_w, height))
+        if cand is not None:
+            return cand
 
     x = min(max(work_area.left + 8, bubble.left), max(work_area.left + 8, work_area.right - width - 8))
     room_above = (bubble.top - 8) - (work_area.top + 4)
     if room_above >= height:
-        return Rect.from_xywh(x, bubble.top - height - 8, width, height)
+        cand = _valid(Rect.from_xywh(x, bubble.top - height - 8, width, height))
+        if cand is not None:
+            return cand
 
     room_below = (work_area.bottom - 4) - (bubble.bottom + 8)
     if room_below >= height:
-        return Rect.from_xywh(x, bubble.bottom + 8, width, height)
+        cand = _valid(Rect.from_xywh(x, bubble.bottom + 8, width, height))
+        if cand is not None:
+            return cand
 
     room_left = (bubble.left - HOVER_MARGIN) - (work_area.left + 8)
     if room_left >= 180:
@@ -130,24 +151,33 @@ def place_hover(bubble: Rect, panel_width: int, panel_height: int, work_area: Re
         lx = bubble.left - HOVER_MARGIN - actual_w
         y = int(round(bubble.mid_y - height / 2.0))
         y = min(max(y, work_area.top + 4), max(work_area.top + 4, work_area.bottom - height - 4))
-        return Rect.from_xywh(lx, y, actual_w, height)
+        cand = _valid(Rect.from_xywh(lx, y, actual_w, height))
+        if cand is not None:
+            return cand
 
     if room_above >= room_below and room_above >= 48:
         actual_h = min(height, room_above)
-        return Rect.from_xywh(x, bubble.top - actual_h - 8, width, actual_h)
+        cand = _valid(Rect.from_xywh(x, bubble.top - actual_h - 8, width, actual_h))
+        if cand is not None:
+            return cand
     if room_below >= 48:
         actual_h = min(height, room_below)
-        return Rect.from_xywh(x, bubble.bottom + 8, width, actual_h)
+        cand = _valid(Rect.from_xywh(x, bubble.bottom + 8, width, actual_h))
+        if cand is not None:
+            return cand
 
     if room_right >= room_left and room_right >= 120:
         actual_w = min(width, room_right)
-        return Rect.from_xywh(bubble.right + HOVER_MARGIN, work_area.top + 4, actual_w, height)
+        cand = _valid(Rect.from_xywh(bubble.right + HOVER_MARGIN, work_area.top + 4, actual_w, height))
+        if cand is not None:
+            return cand
     if room_left >= 120:
         actual_w = min(width, room_left)
-        return Rect.from_xywh(bubble.left - HOVER_MARGIN - actual_w, work_area.top + 4, actual_w, height)
+        cand = _valid(Rect.from_xywh(bubble.left - HOVER_MARGIN - actual_w, work_area.top + 4, actual_w, height))
+        if cand is not None:
+            return cand
 
-    below_y = min(bubble.bottom + 8, max(work_area.top + 4, work_area.bottom - height - 4))
-    return Rect.from_xywh(x, below_y, width, height)
+    return None
 
 
 def place_capsule(composer: Rect, panel_width: int, panel_height: int, work_area: Rect) -> Rect:

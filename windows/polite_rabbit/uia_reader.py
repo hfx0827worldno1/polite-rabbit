@@ -232,13 +232,15 @@ def is_whatsapp_window(
 
 def is_search_box(node: UIANode, window_rect: Rect) -> bool:
     """Identify WhatsApp search/filter inputs so hotkeys never paste into them."""
+    if node.control_type not in (UIA_EDIT, UIA_DOCUMENT):
+        return False
     aid = (node.automation_id or "").casefold()
     if aid in KNOWN_SEARCH_IDS or "search" in aid or "filter" in aid:
         return True
     blob = f"{node.name} {node.automation_id} {node.class_name}".casefold()
     if any(hint in blob for hint in SEARCH_HINTS):
         return True
-    if node.control_type in (UIA_EDIT, UIA_DOCUMENT) and window_rect.height > 0 and window_rect.width > 0:
+    if window_rect.height > 0 and window_rect.width > 0:
         if node.rect.top < window_rect.top + int(window_rect.height * 0.35):
             return True
         if window_rect.width >= 560 and node.rect.right <= window_rect.left + int(window_rect.width * 0.42):
@@ -311,26 +313,90 @@ def _rect_inside_region(rect: Rect, region: Rect) -> bool:
     return True
 
 
-def _detect_sidebar_nodes(nodes: list[UIANode], window_rect: Rect) -> list[UIANode]:
+def _horizontal_overlap(a: Rect, b: Rect) -> int:
+    return max(0, min(a.right, b.right) - max(a.left, b.left))
+
+
+def _detect_sidebar_nodes(
+    nodes: list[UIANode],
+    window_rect: Rect,
+    composer_rect: Rect | None = None,
+    by_index: dict[int, UIANode] | None = None,
+) -> list[UIANode]:
     """Identify left conversation list sidebar containers so their previews are never translated."""
     result: list[UIANode] = []
+    seen: set[int] = set()
+    by_idx = by_index or {n.index: n for n in nodes}
+    tall_containers = [
+        n for n in nodes
+        if not n.is_offscreen
+        and n.control_type in (UIA_LIST, UIA_PANE, UIA_GROUP, UIA_CUSTOM)
+        and n.rect.width >= 80
+        and n.rect.height >= 100
+        and n.automation_id.casefold() not in KNOWN_CONTAINER_IDS
+    ]
     for node in nodes:
         if node.is_offscreen:
             continue
         aid = node.automation_id.casefold()
         if aid in KNOWN_SIDEBAR_IDS:
             result.append(node)
+            seen.add(node.index)
             continue
+        if node not in tall_containers:
+            continue
+        # Rule 1: Strictly left of the confirmed chat composer (works at any split width, e.g. 540/260, 620/280).
+        if composer_rect is not None and composer_rect.left > window_rect.left + 60:
+            if node.rect.right <= composer_rect.left + 12:
+                result.append(node)
+                seen.add(node.index)
+                continue
+        # Rule 2: Side-by-side two-column layout where another peer container sits cleanly to its right.
+        if node.rect.left < window_rect.mid_x:
+            has_right_peer = any(
+                other.index != node.index
+                and other.rect.width >= 120
+                and node.rect.right <= other.rect.left + 24
+                and node.rect.intersection_height(other.rect) >= 80
+                and not _is_descendant_of(other, node.index, by_idx)
+                and not _is_descendant_of(node, other.index, by_idx)
+                for other in tall_containers
+            )
+            if has_right_peer:
+                result.append(node)
+                seen.add(node.index)
+                continue
+        # Rule 3: Fallback geometry when no composer or peer container is visible.
         if (
-            window_rect.width >= 560
+            composer_rect is None
+            and window_rect.width >= 560
             and node.control_type in (UIA_LIST, UIA_PANE, UIA_GROUP)
-            and node.rect.width >= 80
             and node.rect.height >= 120
             and node.rect.right <= window_rect.left + int(window_rect.width * 0.42)
-            and aid not in KNOWN_CONTAINER_IDS
         ):
             result.append(node)
+            seen.add(node.index)
     return result
+
+
+def _has_multiple_leaf_bubbles(node: UIANode, children_map: dict[int, list[UIANode]]) -> bool:
+    """Return True if a wrapper Group/Custom contains >= 2 distinct ListItem/Text bubble children."""
+    count = 0
+    stack = list(children_map.get(node.index, ()))
+    visited = 0
+    while stack and visited < 64:
+        ch = stack.pop(0)
+        visited += 1
+        if ch.is_offscreen:
+            continue
+        if ch.control_type in (UIA_LIST_ITEM, UIA_TEXT) and ch.rect.width >= 20 and ch.rect.height >= 12:
+            count += 1
+            if count >= 2:
+                return True
+            if ch.control_type == UIA_LIST_ITEM:
+                continue
+        stack.extend(children_map.get(ch.index, ()))
+    return False
 
 
 def _find_heuristic_container(
@@ -339,54 +405,81 @@ def _find_heuristic_container(
     window_rect: Rect,
     sidebar_indices: set[int],
     by_index: dict[int, UIANode],
-) -> tuple[UIANode | None, Rect]:
-    """Locate the main chat message list container by geometry and child density."""
+    composer_rect: Rect | None = None,
+    sidebar_right: int | None = None,
+) -> tuple[UIANode | None, Rect | None]:
+    """Locate the main chat message list container anchored by composer ownership, never item count alone."""
     best_node: UIANode | None = None
     best_score = -1.0
     win_area = max(1, window_rect.width * window_rect.height)
+    sb_right = sidebar_right if sidebar_right is not None else window_rect.left
     for node in nodes:
-        if node.is_offscreen or node.rect.width < 160 or node.rect.height < 100:
+        if node.is_offscreen or node.rect.width < 120 or node.rect.height < 80:
             continue
         if node.control_type not in (UIA_LIST, UIA_PANE, UIA_GROUP, UIA_CUSTOM):
             continue
         if node.index in sidebar_indices or any(_is_descendant_of(node, s, by_index) for s in sidebar_indices):
             continue
-        # Exclude the left-hand chat sidebar when window is wide enough for split view.
-        if window_rect.width >= 560 and node.rect.right <= window_rect.left + int(window_rect.width * 0.42):
-            continue
+        if composer_rect is not None:
+            # Must horizontally align with the confirmed active chat composer and sit above it.
+            overlap = _horizontal_overlap(node.rect, composer_rect)
+            min_overlap = min(80, max(40, int(composer_rect.width * 0.5)))
+            if overlap < min_overlap:
+                continue
+            if node.rect.left < composer_rect.left - 24:
+                continue
+            if node.rect.top >= composer_rect.top - 10:
+                continue
+        else:
+            # Without a composer, never pick a left-column list; require confirmed right-pane geometry.
+            if sidebar_indices and node.rect.left < sb_right - 16:
+                continue
+            if not sidebar_indices and node.rect.right <= window_rect.left + int(window_rect.width * 0.55):
+                continue
+            if window_rect.width >= 560 and node.rect.right <= window_rect.left + int(window_rect.width * 0.48):
+                continue
+
         direct_children = children_map.get(node.index, [])
         list_items = sum(
             1 for ch in direct_children
             if not ch.is_offscreen and ch.control_type in (UIA_LIST_ITEM, UIA_GROUP, UIA_TEXT, UIA_CUSTOM)
         )
         if node.control_type == UIA_LIST:
-            type_bonus = 2.0
+            type_bonus = 2.5
+        elif (composer_rect is not None or sidebar_indices) and list_items >= 1:
+            type_bonus = 1.5
         elif list_items >= 2:
             type_bonus = 1.0
         else:
             continue
+
         area_ratio = (node.rect.width * node.rect.height) / win_area
-        right_bias = 1.2 if node.rect.mid_x >= window_rect.mid_x else 0.7
-        score = type_bonus * (1.0 + min(list_items, 20) * 0.35) * (0.5 + area_ratio) * right_bias
+        if composer_rect is not None:
+            align_penalty = (abs(node.rect.left - composer_rect.left) + abs(node.rect.right - composer_rect.right)) / max(1.0, float(window_rect.width))
+            align_bonus = max(0.3, 1.5 - align_penalty)
+        else:
+            align_bonus = 1.2 if node.rect.mid_x >= window_rect.mid_x else 0.5
+        # Cap item-count contribution tightly so sidebar preview volume can never override column ownership.
+        item_factor = 1.0 + min(list_items, 4) * 0.1
+        score = type_bonus * align_bonus * item_factor * (0.5 + area_ratio)
         if score > best_score:
             best_score = score
             best_node = node
     if best_node is not None:
         return best_node, best_node.rect
-    # Fallback synthetic chat region: exclude window titlebar + chat header bar (~78px)
-    # and left conversation sidebar (~24% on split-view windows >= 560px wide).
-    left_edge = (
-        window_rect.left + int(window_rect.width * 0.24)
-        if window_rect.width >= 560
-        else window_rect.left + 8
-    )
-    fallback = Rect(
-        left=left_edge,
-        top=window_rect.top + 78,
-        right=window_rect.right - 8,
-        bottom=max(window_rect.top + 150, window_rect.bottom - 72),
-    )
-    return None, fallback
+    if composer_rect is not None:
+        left_edge = max(sb_right, composer_rect.left - 8)
+        right_edge = min(window_rect.right - 4, composer_rect.right + 16)
+        if right_edge - left_edge >= 80:
+            fallback = Rect(
+                left=left_edge,
+                top=window_rect.top + 78,
+                right=right_edge,
+                bottom=max(window_rect.top + 150, composer_rect.top - 2),
+            )
+            return None, fallback
+    # Ambiguous layout with neither confirmed container nor composer: stop translating (0 bubbles).
+    return None, None
 
 
 def _is_descendant_of(node: UIANode, ancestor_index: int, by_index: dict[int, UIANode]) -> bool:
@@ -427,7 +520,45 @@ def extract_snapshot_from_nodes(
         if node.parent_index is not None:
             children_map.setdefault(node.parent_index, []).append(node)
 
-    sidebar_nodes = _detect_sidebar_nodes(nodes, window.rect)
+    # 1. Identify known sidebars first so composer lookup never latches onto a sidebar edit box.
+    known_sidebar_indices = {
+        n.index for n in nodes if not n.is_offscreen and n.automation_id.casefold() in KNOWN_SIDEBAR_IDS
+    }
+
+    def _in_known_sidebar(node: UIANode) -> bool:
+        return node.index in known_sidebar_indices or any(
+            _is_descendant_of(node, sid, by_index) for sid in known_sidebar_indices
+        )
+
+    # 2. Composer (strictly excluding search boxes & known sidebars) — anchors active chat column.
+    composer_node = next(
+        (
+            n for n in nodes
+            if n.automation_id.casefold() in KNOWN_COMPOSER_IDS
+            and not n.is_offscreen
+            and not _in_known_sidebar(n)
+            and not is_search_box(n, window.rect)
+        ),
+        None,
+    )
+    if composer_node is None:
+        composer_node = next(
+            (
+                n for n in nodes
+                if not n.is_offscreen
+                and not _in_known_sidebar(n)
+                and _looks_like_composer(n, window.rect)
+            ),
+            None,
+        )
+    composer_rect = composer_node.rect if composer_node and composer_node.rect.width > 0 else None
+    composer_focused = bool(composer_node.has_focus) if composer_node else False
+    composer_text = ""
+    if composer_node is not None:
+        raw_text = composer_node.value or composer_node.name
+        composer_text = meaningful_composer_text(raw_text, placeholder=composer_node.name, description=composer_node.name)
+
+    sidebar_nodes = _detect_sidebar_nodes(nodes, window.rect, composer_rect=composer_rect, by_index=by_index)
     sidebar_indices = {n.index for n in sidebar_nodes}
     sidebar_right = max((n.rect.right for n in sidebar_nodes), default=window.rect.left)
 
@@ -440,34 +571,12 @@ def extract_snapshot_from_nodes(
             return True
         return False
 
-    # 1. Header title
+    # 3. Header title
     header_node = next(
         (n for n in nodes if n.automation_id.casefold() in KNOWN_HEADER_IDS and not n.is_offscreen and not _in_sidebar(n)),
         None,
     )
     chat_title = _node_text(header_node, children_map) if header_node else ""
-
-    # 2. Composer (strictly excluding search boxes)
-    composer_node = next(
-        (
-            n for n in nodes
-            if n.automation_id.casefold() in KNOWN_COMPOSER_IDS
-            and not n.is_offscreen
-            and not is_search_box(n, window.rect)
-        ),
-        None,
-    )
-    if composer_node is None:
-        composer_node = next(
-            (n for n in nodes if not n.is_offscreen and _looks_like_composer(n, window.rect)),
-            None,
-        )
-    composer_rect = composer_node.rect if composer_node and composer_node.rect.width > 0 else None
-    composer_focused = bool(composer_node.has_focus) if composer_node else False
-    composer_text = ""
-    if composer_node is not None:
-        raw_text = composer_node.value or composer_node.name
-        composer_text = meaningful_composer_text(raw_text, placeholder=composer_node.name, description=composer_node.name)
 
     def _is_excluded_chrome(node: UIANode) -> bool:
         if _in_sidebar(node) or is_search_box(node, window.rect):
@@ -520,7 +629,10 @@ def extract_snapshot_from_nodes(
             and n.rect.width >= 20
             and n.rect.height >= 12
             and _is_descendant_of(n, known_container.index, by_index)
-            and (n.automation_id.casefold() in KNOWN_BUBBLE_IDS or n.control_type == UIA_LIST_ITEM)
+            and (
+                n.automation_id.casefold() in KNOWN_BUBBLE_IDS
+                or n.control_type in (UIA_LIST_ITEM, UIA_TEXT)
+            )
             and _rect_inside_region(n.rect, container_rect)
             and not _is_excluded_chrome(n)
         ]
@@ -536,7 +648,11 @@ def extract_snapshot_from_nodes(
         ]
 
     selected_known_indices: set[int] = set()
-    for node in sorted(known_candidates, key=lambda n: (n.depth, n.index)):
+    # Select higher-level bubble/ListItem nodes before standalone Text nodes so child Text isn't duplicated.
+    for node in sorted(
+        known_candidates,
+        key=lambda n: (0 if (n.automation_id.casefold() in KNOWN_BUBBLE_IDS or n.control_type == UIA_LIST_ITEM) else 1, n.depth, n.index),
+    ):
         if any(_is_descendant_of(node, idx, by_index) for idx in selected_known_indices):
             continue
         text = _node_text(node, children_map)
@@ -545,53 +661,104 @@ def extract_snapshot_from_nodes(
             bubbles.append(UIABubble(text=text, rect=node.rect, engine="known"))
 
     if bubbles:
+        if known_container is None:
+            supp_left = max(chat_region.left, composer_rect.left - 8) if composer_rect is not None else chat_region.left
+            supp_right = min(chat_region.right, composer_rect.right + 16) if composer_rect is not None else chat_region.right
+            supp_region = Rect(left=supp_left, top=chat_region.top, right=supp_right, bottom=chat_region.bottom)
+            for node in sorted(nodes, key=lambda n: (n.depth, n.index)):
+                if node.index in selected_known_indices or node.is_offscreen:
+                    continue
+                if node.control_type not in (UIA_LIST_ITEM, UIA_TEXT):
+                    continue
+                if node.rect.width < 20 or node.rect.height < 12:
+                    continue
+                if not _rect_inside_region(node.rect, supp_region) or _is_excluded_chrome(node):
+                    continue
+                if any(
+                    _is_descendant_of(node, idx, by_index) or _is_descendant_of(by_index[idx], node.index, by_index)
+                    for idx in selected_known_indices
+                    if idx in by_index
+                ):
+                    continue
+                text = _node_text(node, children_map)
+                if text:
+                    selected_known_indices.add(node.index)
+                    bubbles.append(UIABubble(text=text, rect=node.rect, engine="known"))
         engine_used = "known"
     else:
         # 4. Engine 2: Heuristic list & bubble recognition (resilient to WhatsApp UI updates)
         heur_container, heur_rect = _find_heuristic_container(
-            nodes, children_map, window.rect, sidebar_indices, by_index
+            nodes,
+            children_map,
+            window.rect,
+            sidebar_indices,
+            by_index,
+            composer_rect=composer_rect,
+            sidebar_right=sidebar_right,
         )
         effective_rect = container_rect or heur_rect
-        if sidebar_right > effective_rect.left:
-            effective_rect = Rect(
-                left=sidebar_right,
-                top=effective_rect.top,
-                right=effective_rect.right,
-                bottom=effective_rect.bottom,
-            )
-        container_rect = effective_rect
-        candidate_nodes: list[UIANode] = []
-        if heur_container is not None:
-            direct = [
-                ch for ch in children_map.get(heur_container.index, [])
-                if not ch.is_offscreen
-                and ch.control_type in (UIA_LIST_ITEM, UIA_GROUP, UIA_TEXT, UIA_CUSTOM)
-                and ch.rect.width >= 24
-                and ch.rect.height >= 14
-                and _rect_inside_region(ch.rect, effective_rect)
-            ]
-            candidate_nodes = direct
-        if not candidate_nodes:
-            candidate_nodes = [
-                n for n in nodes
-                if not n.is_offscreen
-                and n.control_type in (UIA_LIST_ITEM, UIA_TEXT)
-                and n.rect.width >= 24
-                and 14 <= n.rect.height <= max(400, int(effective_rect.height * 0.85))
-                and _rect_inside_region(n.rect, effective_rect)
-            ]
-        selected_heur_indices: set[int] = set()
-        for node in sorted(candidate_nodes, key=lambda n: (n.depth, n.index)):
-            if _is_excluded_chrome(node):
-                continue
-            if any(_is_descendant_of(node, idx, by_index) for idx in selected_heur_indices):
-                continue
-            text = _node_text(node, children_map)
-            if text:
-                selected_heur_indices.add(node.index)
-                bubbles.append(UIABubble(text=text, rect=node.rect, engine="heuristic"))
-        if bubbles:
-            engine_used = "heuristic"
+        if effective_rect is not None:
+            if sidebar_right > effective_rect.left:
+                effective_rect = Rect(
+                    left=sidebar_right,
+                    top=effective_rect.top,
+                    right=effective_rect.right,
+                    bottom=effective_rect.bottom,
+                )
+            container_rect = effective_rect
+            candidate_nodes: list[UIANode] = []
+            if heur_container is not None:
+                direct = [
+                    ch for ch in children_map.get(heur_container.index, [])
+                    if not ch.is_offscreen
+                    and ch.control_type in (UIA_LIST_ITEM, UIA_GROUP, UIA_TEXT, UIA_CUSTOM)
+                    and ch.rect.width >= 20
+                    and ch.rect.height >= 12
+                    and _rect_inside_region(ch.rect, effective_rect)
+                    and not (
+                        ch.control_type in (UIA_GROUP, UIA_CUSTOM)
+                        and _has_multiple_leaf_bubbles(ch, children_map)
+                    )
+                ]
+                nested_leaves = [
+                    n for n in nodes
+                    if not n.is_offscreen
+                    and n.index != heur_container.index
+                    and _is_descendant_of(n, heur_container.index, by_index)
+                    and n.control_type in (UIA_LIST_ITEM, UIA_TEXT)
+                    and n.rect.width >= 20
+                    and 12 <= n.rect.height <= max(400, int(effective_rect.height * 0.85))
+                    and _rect_inside_region(n.rect, effective_rect)
+                ]
+                seen_cand: set[int] = set()
+                for n in direct + nested_leaves:
+                    if n.index not in seen_cand:
+                        seen_cand.add(n.index)
+                        candidate_nodes.append(n)
+            if not candidate_nodes:
+                candidate_nodes = [
+                    n for n in nodes
+                    if not n.is_offscreen
+                    and n.control_type in (UIA_LIST_ITEM, UIA_TEXT)
+                    and n.rect.width >= 20
+                    and 12 <= n.rect.height <= max(400, int(effective_rect.height * 0.85))
+                    and _rect_inside_region(n.rect, effective_rect)
+                ]
+            selected_heur_indices: set[int] = set()
+            for node in sorted(
+                candidate_nodes,
+                key=lambda n: (0 if n.control_type == UIA_LIST_ITEM else (1 if n.control_type in (UIA_GROUP, UIA_CUSTOM) else 2), n.depth, n.index),
+            ):
+                if _is_excluded_chrome(node):
+                    continue
+                if any(_is_descendant_of(node, idx, by_index) for idx in selected_heur_indices):
+                    continue
+                text = _node_text(node, children_map)
+                if text:
+                    selected_heur_indices.add(node.index)
+                    bubbles.append(UIABubble(text=text, rect=node.rect, engine="heuristic"))
+            if bubbles:
+                engine_used = "heuristic"
 
     final_bubbles = _dedupe_and_sort_bubbles(bubbles)
     return UIASnapshot(
@@ -1104,14 +1271,30 @@ class WhatsAppUIAReader:
             return None
         return backend.find_whatsapp_window(host_title_override=self.host_title_override)
 
+    def composer_context(self, hwnd: int | None = None) -> tuple[bool, str]:
+        """Verify foreground + composer focus before/after UIA walk and return a chat-bound context token."""
+        fg_before = self.foreground_hwnd()
+        if hwnd is not None and fg_before is not None and fg_before != hwnd:
+            return False, ""
+        snap = self.snapshot(max_nodes=800)
+        fg_after = self.foreground_hwnd()
+        if hwnd is not None and fg_after is not None and fg_after != hwnd:
+            return False, ""
+        if snap is None or snap.minimized:
+            return False, ""
+        if hwnd is not None and snap.hwnd != hwnd:
+            return False, ""
+        if not snap.composer_focused or snap.composer_rect is None:
+            return False, ""
+        rect = snap.composer_rect
+        anchors = "|".join(b.text[:40] for b in snap.bubbles[-3:])
+        token = f"{snap.hwnd}|{snap.chat_title}|{rect.left},{rect.top},{rect.right},{rect.bottom}|{anchors}"
+        return True, token
+
     def is_composer_focused(self, hwnd: int | None = None) -> bool:
         """Return True only when the official WhatsApp message composer (not search box) holds focus."""
-        snap = self.snapshot(max_nodes=800)
-        if snap is None or snap.minimized:
-            return False
-        if hwnd is not None and snap.hwnd != hwnd:
-            return False
-        return bool(snap.composer_focused)
+        ok, _ = self.composer_context(hwnd)
+        return ok
 
     def snapshot(self, *, max_nodes: int = 1200) -> UIASnapshot | None:
         backend = self._get_backend()

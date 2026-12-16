@@ -84,7 +84,21 @@ class Translator:
         self._throttle_seconds = max(0.0, float(throttle_seconds))
         self._inflight_lock = threading.Lock()
         self._inflight: dict[str, _InflightSlot] = {}
-        self.persistent_cache_error: str = ""
+        self.persistent_cache_read_error: str = ""
+        self.persistent_cache_write_error: str = ""
+
+    @property
+    def persistent_cache_error(self) -> str:
+        return self.persistent_cache_read_error or self.persistent_cache_write_error
+
+    @persistent_cache_error.setter
+    def persistent_cache_error(self, value: str) -> None:
+        cleaned = value or ""
+        if not cleaned:
+            self.persistent_cache_read_error = ""
+            self.persistent_cache_write_error = ""
+        else:
+            self.persistent_cache_read_error = cleaned
 
     @staticmethod
     def _check_cancel(should_cancel: Callable[[], bool] | None) -> None:
@@ -111,6 +125,7 @@ class Translator:
         disk_key = make_cache_key(direction, text, config.model, prompt)
 
         cached = self._lookup_caches(mem_key, disk_key)
+        self._check_cancel(should_cancel)
         if cached is not None:
             return cached
 
@@ -141,12 +156,14 @@ class Translator:
             try:
                 self._check_cancel(should_cancel)
                 cached = self._lookup_caches(mem_key, disk_key)
+                self._check_cancel(should_cancel)
                 if cached is not None:
                     slot.result = cached
                     return cached
                 with self._gate:
                     self._check_cancel(should_cancel)
                     cached = self._lookup_caches(mem_key, disk_key)
+                    self._check_cancel(should_cancel)
                     if cached is not None:
                         slot.result = cached
                         return cached
@@ -178,9 +195,9 @@ class Translator:
         if self.persistent_cache is not None:
             try:
                 value = self.persistent_cache.lookup(disk_key)
-                self.persistent_cache_error = ""
+                self.persistent_cache_read_error = ""
             except Exception as error:
-                self.persistent_cache_error = f"本地译文缓存读取异常：{error}"
+                self.persistent_cache_read_error = f"本地译文缓存读取异常：{error}"
                 value = None
             if value is not None:
                 if self.cache is not None:
@@ -194,6 +211,6 @@ class Translator:
         if self.persistent_cache is not None:
             try:
                 self.persistent_cache.store(disk_key, source, value, direction, model)
-                self.persistent_cache_error = ""
+                self.persistent_cache_write_error = ""
             except Exception as error:
-                self.persistent_cache_error = f"本地译文缓存写入异常：{error}"
+                self.persistent_cache_write_error = f"本地译文缓存写入异常：{error}"

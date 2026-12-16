@@ -38,6 +38,7 @@ jobs:
           if ($proc.ExitCode -ne 0) {
             throw "PoliteRabbit-Win.exe --self-check failed with exit code $($proc.ExitCode)"
           }
+          Write-Host "SELF_CHECK_EXIT=$($proc.ExitCode)"
           Get-Content ".\dist\SHA256SUMS.txt"
       - name: Upload PoliteRabbit-Win.exe
         uses: actions/upload-artifact@v4

@@ -28,6 +28,34 @@ from polite_rabbit.bubble_parser import (
 from polite_rabbit.cache import PersistentTranslationCache, make_cache_key, normalize_cache_text
 from polite_rabbit.companion import build_cards_from_snapshot
 from polite_rabbit.config import Config, load_config, save_config
+from polite_rabbit.secret_store import (
+    DEFAULT_CREDENTIAL_TARGET,
+    list_memory_targets,
+    load_secret,
+    restore_memory_store,
+    save_secret,
+    snapshot_memory_store,
+)
+
+_CRED_ENV_PATCH = None
+_CRED_SNAPSHOT = None
+
+
+def setUpModule():
+    global _CRED_ENV_PATCH, _CRED_SNAPSHOT
+    _CRED_SNAPSHOT = snapshot_memory_store()
+    _CRED_ENV_PATCH = patch.dict(os.environ, {"POLITE_RABBIT_USE_MEMORY_CRED": "1"})
+    _CRED_ENV_PATCH.start()
+
+
+def tearDownModule():
+    global _CRED_ENV_PATCH, _CRED_SNAPSHOT
+    if _CRED_ENV_PATCH is not None:
+        _CRED_ENV_PATCH.stop()
+        _CRED_ENV_PATCH = None
+    if _CRED_SNAPSHOT is not None:
+        restore_memory_store(_CRED_SNAPSHOT)
+        _CRED_SNAPSHOT = None
 from polite_rabbit.layout import (
     Rect,
     decide_monitor,
@@ -274,6 +302,13 @@ class DualEngineUIATests(unittest.TestCase):
 
 
 class ConfigAndStatusTests(unittest.TestCase):
+    def setUp(self):
+        snap = snapshot_memory_store()
+        self.addCleanup(restore_memory_store, snap)
+        env_patch = patch.dict(os.environ, {"POLITE_RABBIT_USE_MEMORY_CRED": "1"})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
     def test_v11_config_defaults_and_legacy_upgrade(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
@@ -429,6 +464,13 @@ class _StubRoot:
 
 class HighRiskCounterExampleTests(unittest.TestCase):
     """Explicit counter-example tests for all 7 high-risk items + medium/low regressions."""
+
+    def setUp(self):
+        snap = snapshot_memory_store()
+        self.addCleanup(restore_memory_store, snap)
+        env_patch = patch.dict(os.environ, {"POLITE_RABBIT_USE_MEMORY_CRED": "1"})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
 
     def _make_controller(self, reader, translator, cfg_box, cursor_box):
         from polite_rabbit.companion import CompanionController
@@ -896,9 +938,11 @@ class HighRiskCounterExampleTests(unittest.TestCase):
 
     def test_counterexample_h7_no_plaintext_key_and_safe_legacy_migration(self):
         from polite_rabbit.config import has_legacy_plaintext_key, migrate_legacy_plaintext_key
-        from polite_rabbit.secret_store import delete_secret
 
-        self.addCleanup(delete_secret)
+        # Pre-seed default sentinel to prove running this test never touches or deletes real default credentials.
+        save_secret("sentinel-default-prod-key", target=DEFAULT_CREDENTIAL_TARGET)
+        before_targets = set(list_memory_targets())
+
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
             # 1. Saving config leaves zero plaintext api_key in config.json
@@ -909,6 +953,8 @@ class HighRiskCounterExampleTests(unittest.TestCase):
             self.assertNotIn("api_key", stored)
             self.assertTrue(stored.get("api_key_ref"))
             self.assertEqual(load_config(path).api_key, "unit-secret-cred-123")
+            # Clear cleanly so temp target leaves 0 residue
+            save_config(Config(api_key=""), path)
 
             # 2. Legacy plaintext file migrates after readback verification
             legacy_path = Path(tmp) / "legacy.json"
@@ -918,6 +964,7 @@ class HighRiskCounterExampleTests(unittest.TestCase):
             self.assertFalse(has_legacy_plaintext_key(legacy_path))
             self.assertNotIn("legacy-plain-key-999", legacy_path.read_text(encoding="utf-8"))
             self.assertEqual(load_config(legacy_path).api_key, "legacy-plain-key-999")
+            save_config(Config(api_key=""), legacy_path)
 
             # 3. If credential manager fails during migration, legacy file stays untouched
             fail_path = Path(tmp) / "fail_legacy.json"
@@ -926,6 +973,10 @@ class HighRiskCounterExampleTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     migrate_legacy_plaintext_key(fail_path)
             self.assertIn("keep-me-safe", fail_path.read_text(encoding="utf-8"))
+
+        # Verify default credential sentinel is untouched and 0 test credential entries remain.
+        self.assertEqual(load_secret(DEFAULT_CREDENTIAL_TARGET), "sentinel-default-prod-key")
+        self.assertEqual(set(list_memory_targets()), before_targets)
 
     def test_medium_and_low_regressions(self):
         from polite_rabbit import __version__
@@ -1076,6 +1127,667 @@ class HighRiskCounterExampleTests(unittest.TestCase):
                 patch("polite_rabbit.app.ctypes.set_last_error", lambda *_a: None, create=True), \
                 patch("polite_rabbit.app.ctypes.get_last_error", lambda: 5, create=True):
             self.assertFalse(acquire_single_instance())
+
+    def test_round2_p0_native_target_prefix_guard(self):
+        from polite_rabbit.secret_store import _assert_native_target_allowed
+
+        with patch.dict(os.environ, {"POLITE_RABBIT_TEST_TARGET_PREFIX": "PoliteRabbit/ci_test_abc"}):
+            with self.assertRaises(PermissionError):
+                _assert_native_target_allowed(DEFAULT_CREDENTIAL_TARGET)
+            _assert_native_target_allowed("PoliteRabbit/ci_test_abc/key")
+
+    def test_round2_h1_same_window_chat_switch_hover_delayed_capsule_and_empty_chat_no_flicker(self):
+        snap_alice = UIASnapshot(
+            hwnd=101,
+            window_title="WhatsApp",
+            process_name="WhatsApp.exe",
+            window_rect=Rect(20, 40, 640, 580),
+            minimized=False,
+            chat_title="Alice",
+            container_rect=Rect(220, 100, 620, 500),
+            bubbles=[UIABubble("Alice secret message here", Rect(240, 140, 460, 190))],
+            composer_rect=Rect(220, 515, 620, 560),
+            composer_focused=True,
+            engine_used="known",
+        )
+        snap_bob = UIASnapshot(
+            hwnd=101,
+            window_title="WhatsApp",
+            process_name="WhatsApp.exe",
+            window_rect=Rect(20, 40, 640, 580),
+            minimized=False,
+            chat_title="Bob",
+            container_rect=Rect(220, 100, 620, 500),
+            bubbles=[UIABubble("Bob new message here", Rect(240, 260, 460, 310))],
+            composer_rect=Rect(220, 515, 620, 560),
+            composer_focused=True,
+            engine_used="known",
+        )
+        snap_empty = UIASnapshot(
+            hwnd=101,
+            window_title="WhatsApp",
+            process_name="WhatsApp.exe",
+            window_rect=Rect(20, 40, 640, 580),
+            minimized=False,
+            chat_title="EmptyChat",
+            container_rect=Rect(220, 100, 620, 500),
+            bubbles=[],
+            composer_rect=Rect(220, 515, 620, 560),
+            composer_focused=True,
+            engine_used="known",
+        )
+        state = {"snap": snap_alice, "fg": 101}
+        reader = type("_R", (), {
+            "snapshot": lambda self: state["snap"],
+            "foreground_hwnd": lambda self: state["fg"],
+            "close": lambda self: None,
+        })()
+        tr = Translator(client=type("_C", (), {"send": lambda self, **k: f"译:{k['text']}"})())
+        cfg_box = {"cfg": Config(api_key="unit-test-key", display_mode="hover")}
+        cursor_box = {"pos": (300, 160)}
+        ctrl = self._make_controller(reader, tr, cfg_box, cursor_box)
+
+        # 1. Show hover card for Alice
+        ctrl.tick_once()
+        time.sleep(0.08)
+        ctrl.drain_ui_queue()
+        ctrl.mouse_tick()
+        ctrl._hover_since -= 0.2
+        ctrl.mouse_tick()
+        self.assertTrue(ctrl.hover.visible)
+        self.assertIn("Alice", ctrl.hover.last_text)
+        # Keep pointer inside old hover card rect, then switch to Bob inside same HWND (101)
+        old_hover_rect = ctrl.hover.last_rect
+        cursor_box["pos"] = (int(old_hover_rect.mid_x), int(old_hover_rect.mid_y))
+        state["snap"] = snap_bob
+        ctrl.tick_once()
+        self.assertFalse(ctrl.hover.visible, "Switching chat in same window must immediately hide old hover")
+        ctrl.mouse_tick()
+        self.assertFalse(ctrl.hover.visible, "Mouse tick inside old hover rect must not resurrect old chat hover")
+
+        # 2. Delayed capsule status fired before/during background must not reappear on returning foreground
+        ctrl.set_capsule_status("success", "旧聊天已替换")
+        state["fg"] = 999
+        ctrl.tick_once()
+        self.assertFalse(ctrl.capsule.visible)
+        # Returning to foreground must show idle text, never stale status
+        state["fg"] = 101
+        ctrl.tick_once()
+        self.assertTrue(ctrl.capsule.visible)
+        self.assertEqual(ctrl._capsule_state, "idle")
+        self.assertNotIn("旧聊天已替换", ctrl.capsule.last_text)
+
+        # 3. Empty chat across 2 consecutive tick + mouse_tick cycles must not flicker sidebar/capsule
+        cfg_box["cfg"] = Config(api_key="unit-test-key", display_mode="sidebar")
+        state["snap"] = snap_empty
+        for _ in range(2):
+            ctrl.tick_once()
+            self.assertTrue(ctrl.sidebar.visible)
+            self.assertTrue(ctrl.capsule.visible)
+            ctrl.mouse_tick()
+            self.assertTrue(ctrl.sidebar.visible, "Empty chat mouse_tick must not hide sidebar")
+            self.assertTrue(ctrl.capsule.visible, "Empty chat mouse_tick must not hide capsule")
+
+    def test_round2_h2_narrow_two_column_540_620_mixed_listitem_text_and_search_keywords(self):
+        # 1. Narrow two-column windows (540/260 and 620/280) with 12 left previews vs 1 right message, no known IDs
+        for win_w, left_w in ((540, 260), (620, 280)):
+            win = WindowInfo(101, "WhatsApp", "WhatsApp.exe", "CustomHost", Rect(0, 0, win_w, 720), False)
+            nodes = [
+                UIANode(0, UIA_WINDOW, "WhatsApp", "", "CustomHost", "", win.rect, index=0, parent_index=None),
+                UIANode(1, UIA_LIST, "", "", "ListBox", "", Rect(0, 60, left_w, 700), index=1, parent_index=0),
+            ]
+            idx = 2
+            for i in range(12):
+                nodes.append(
+                    UIANode(2, UIA_LIST_ITEM, f"Sidebar Preview {i}: urgent refund request", "", "ListItem", "", Rect(8, 70 + i * 48, left_w - 8, 112 + i * 48), index=idx, parent_index=1)
+                )
+                idx += 1
+            right_list_idx = idx
+            nodes.append(UIANode(1, UIA_LIST, "", "", "ListBox", "", Rect(left_w, 60, win_w, 620), index=right_list_idx, parent_index=0))
+            idx += 1
+            nodes.append(UIANode(2, UIA_LIST_ITEM, "Active Right Chat: Please send tracking number", "", "ListItem", "", Rect(left_w + 12, 140, win_w - 16, 185), index=idx, parent_index=right_list_idx))
+            idx += 1
+            # Test both WITH composer and WITHOUT composer
+            nodes_with_composer = list(nodes) + [
+                UIANode(1, UIA_EDIT, "Type a message", "", "Edit", "", Rect(left_w + 8, 640, win_w - 8, 695), index=idx, parent_index=0)
+            ]
+            for variant_nodes in (nodes_with_composer, nodes):
+                snap = extract_snapshot_from_nodes(window=win, nodes=variant_nodes)
+                texts = [b.text for b in snap.bubbles]
+                self.assertEqual(texts, ["Active Right Chat: Please send tracking number"], f"win_w={win_w} left_w={left_w} texts={texts}")
+                self.assertFalse(any("Sidebar Preview" in t for t in texts))
+
+        # 2. Ambiguous single left-half list with no composer and no right column -> 0 bubbles (stop translating)
+        win_ambig = WindowInfo(101, "WhatsApp", "WhatsApp.exe", "CustomHost", Rect(0, 0, 800, 720), False)
+        ambig_nodes = [
+            UIANode(0, UIA_WINDOW, "WhatsApp", "", "CustomHost", "", win_ambig.rect, index=0, parent_index=None),
+            UIANode(1, UIA_LIST, "", "", "ListBox", "", Rect(0, 60, 300, 700), index=1, parent_index=0),
+            UIANode(2, UIA_LIST_ITEM, "Unopened Chat Preview One", "", "ListItem", "", Rect(10, 80, 280, 120), index=2, parent_index=1),
+            UIANode(2, UIA_LIST_ITEM, "Unopened Chat Preview Two", "", "ListItem", "", Rect(10, 130, 280, 170), index=3, parent_index=1),
+        ]
+        snap_ambig = extract_snapshot_from_nodes(window=win_ambig, nodes=ambig_nodes)
+        self.assertEqual(snap_ambig.bubbles, [])
+
+        # 3. Mixed 1 ListItem + 1 standalone Text in message pane + bubbles containing "search" / "research"
+        win_mix = WindowInfo(101, "WhatsApp", "WhatsApp.exe", "CustomHost", Rect(0, 0, 960, 720), False)
+        mix_nodes = [
+            UIANode(0, UIA_WINDOW, "WhatsApp", "", "CustomHost", "", win_mix.rect, index=0, parent_index=None),
+            UIANode(1, UIA_LIST, "", "MessagesList", "ListView", "", Rect(320, 60, 940, 620), index=1, parent_index=0),
+            UIANode(2, UIA_LIST_ITEM, "Please search the catalog for red griddles", "", "ListItem", "", Rect(340, 120, 720, 165), index=2, parent_index=1),
+            UIANode(2, UIA_TEXT, "We finished our market research yesterday", "", "TextBlock", "", Rect(340, 190, 720, 235), index=3, parent_index=1),
+            UIANode(1, UIA_EDIT, "Type a message", "InputBarTextBox", "RichEditBox", "", Rect(320, 640, 940, 695), index=4, parent_index=0),
+        ]
+        snap_mix = extract_snapshot_from_nodes(window=win_mix, nodes=mix_nodes)
+        self.assertEqual(
+            [b.text for b in snap_mix.bubbles],
+            [
+                "Please search the catalog for red griddles",
+                "We finished our market research yesterday",
+            ],
+        )
+
+    def test_round2_h3_same_window_chat_switch_same_draft_and_focus_change_during_uia_read(self):
+        import contextlib
+        from polite_rabbit.win_hook import ClipboardBackup
+
+        class _Keys:
+            class Key:
+                ctrl = "ctrl"
+                right = "right"
+                tab = "tab"
+
+        # Case A: Same window (101), identical draft text, no physical key/mouse events, chat switches Alice -> Bob during translate
+        state = {"ctx": "101|Alice|320,640,960,700|Hi", "fg": 101}
+        pasted = []
+
+        class _Native:
+            def __init__(self):
+                self.seq = 1
+
+            def foreground_details(self):
+                return state["fg"], "WhatsApp", "WhatsApp.exe", "WinUIDesktopWin32WindowClass"
+
+            def foreground(self):
+                return state["fg"], "WhatsApp"
+
+            def down(self, _vk):
+                return False
+
+            def sequence(self):
+                return self.seq
+
+            def snapshot(self):
+                return ClipboardBackup(self.seq, [(13, b"x")], True, True)
+
+            def restore(self, _s, _e):
+                return True
+
+        class _Clip:
+            def __init__(self, native):
+                self.native = native
+                self.text = "周四寄样品"
+
+            def paste(self):
+                return self.text
+
+            def copy(self, val):
+                self.text = val
+                self.native.seq += 1
+
+        class _Ctrl:
+            def __init__(self, native):
+                self.native = native
+
+            def pressed(self, _k):
+                return contextlib.nullcontext()
+
+            def press(self, k):
+                if k == "c":
+                    self.native.seq += 1
+                if k == "v":
+                    pasted.append(k)
+
+            def release(self, _k):
+                pass
+
+        class _TrSwitch:
+            def translate(self, _text, _cfg, _dir):
+                # Chat switches inside same window while draft text remains identical
+                state["ctx"] = "101|Bob|320,640,960,700|Different"
+                return "Shipping sample Thursday."
+
+        native_a = _Native()
+        errors_a = []
+        cfg = Config(api_key="unit-test-key", scope="whatsapp")
+        svc_a = HotkeyService(
+            lambda: cfg,
+            _TrSwitch(),
+            lambda *_a: None,
+            errors_a.append,
+            composer_checker=lambda _h: (True, state["ctx"]),
+            native=native_a,
+            clipboard=_Clip(native_a),
+            controller=_Ctrl(native_a),
+            keyboard=_Keys,
+        )
+        with patch("polite_rabbit.win_hook.time.sleep", lambda *_a, **_k: None):
+            svc_a._busy.acquire()
+            svc_a._run("rewrite", 101, 0, cfg)
+        self.assertEqual(pasted, [], "Same-window chat switch with identical draft must result in 0 pastes")
+        self.assertTrue(errors_a)
+
+        # Case B: Foreground changes DURING final composer_checker UIA read right before Ctrl+V
+        state["ctx"] = "101|Alice|320,640,960,700|Hi"
+        state["fg"] = 101
+        checker_calls = {"n": 0}
+
+        def checker_flip_fg_on_last(_h):
+            checker_calls["n"] += 1
+            # On the final check inside _paste(), simulate foreground switching during the UIA read
+            if checker_calls["n"] >= 8:
+                state["fg"] = 999
+            return True, state["ctx"]
+
+        native_b = _Native()
+        errors_b = []
+        svc_b = HotkeyService(
+            lambda: cfg,
+            type("_T", (), {"translate": lambda *_a: "Shipping sample Thursday."})(),
+            lambda *_a: None,
+            errors_b.append,
+            composer_checker=checker_flip_fg_on_last,
+            native=native_b,
+            clipboard=_Clip(native_b),
+            controller=_Ctrl(native_b),
+            keyboard=_Keys,
+        )
+        with patch("polite_rabbit.win_hook.time.sleep", lambda *_a, **_k: None):
+            svc_b._busy.acquire()
+            svc_b._run("rewrite", 101, 0, cfg)
+        self.assertEqual(pasted, [], "Foreground switch during final UIA check must result in 0 pastes")
+        self.assertTrue(errors_b)
+
+    def test_round2_h4_clipboard_race_during_paste_read_and_foreign_copy_overwrite(self):
+        import contextlib
+        from polite_rabbit.win_hook import ClipboardBackup
+
+        class _Keys:
+            class Key:
+                ctrl = "ctrl"
+                right = "right"
+                tab = "tab"
+
+        # 1. Mutation DURING clipboard.paste() validation read inside _paste() -> 0 pastes, foreign clipboard preserved
+        pasted_v = []
+        restored = []
+
+        class _NativePasteRace:
+            def __init__(self):
+                self.seq = 10
+
+            def foreground_details(self):
+                return 101, "WhatsApp", "WhatsApp.exe", "WinUIDesktopWin32WindowClass"
+
+            def foreground(self):
+                return 101, "WhatsApp"
+
+            def down(self, _vk):
+                return False
+
+            def sequence(self):
+                return self.seq
+
+            def snapshot(self):
+                return ClipboardBackup(self.seq, [(13, b"orig")], True, True)
+
+            def restore(self, _s, _e):
+                restored.append(_e)
+                return True
+
+        class _ClipPasteRace:
+            def __init__(self, native):
+                self.native = native
+                self.text = "你好"
+
+            def paste(self):
+                val = self.text
+                if val == "Hello there.":
+                    # Foreign app overwrites clipboard DURING validation read!
+                    self.text = "FOREIGN_SECRET_CLIP"
+                    self.native.seq += 1
+                return val
+
+            def copy(self, val):
+                self.text = val
+                self.native.seq += 1
+
+        class _CtrlPasteRace:
+            def __init__(self, native):
+                self.native = native
+
+            def pressed(self, _k):
+                return contextlib.nullcontext()
+
+            def press(self, k):
+                if k == "c":
+                    self.native.seq += 1
+                if k == "v":
+                    pasted_v.append(k)
+
+            def release(self, _k):
+                pass
+
+        n1 = _NativePasteRace()
+        c1 = _ClipPasteRace(n1)
+        errs1 = []
+        cfg = Config(api_key="unit-test-key", scope="whatsapp")
+        svc1 = HotkeyService(
+            lambda: cfg,
+            type("_T", (), {"translate": lambda *_a: "Hello there."})(),
+            lambda *_a: None,
+            errs1.append,
+            composer_checker=lambda _h: (True, "101|Alice"),
+            native=n1,
+            clipboard=c1,
+            controller=_CtrlPasteRace(n1),
+            keyboard=_Keys,
+        )
+        with patch("polite_rabbit.win_hook.time.sleep", lambda *_a, **_k: None):
+            svc1._busy.acquire()
+            svc1._run("rewrite", 101, 0, cfg)
+        self.assertEqual(pasted_v, [])
+        self.assertEqual(c1.text, "FOREIGN_SECRET_CLIP")
+        self.assertTrue(errs1)
+
+        # 2. Foreign app overwrites clipboard during _copy() (foreign owner PID or unknown owner 0) -> 0 foreign text sent to translate
+        for owner_pid_val in (9999, 0):
+            for action in ("read", "rewrite"):
+                translated_inputs = []
+                restores_foreign = []
+
+                class _NativeForeignOwner:
+                    def __init__(self):
+                        self.seq = 20
+
+                    def foreground_details(self):
+                        return 101, "WhatsApp", "WhatsApp.exe", "WinUIDesktopWin32WindowClass"
+
+                    def foreground(self):
+                        return 101, "WhatsApp"
+
+                    def down(self, _vk):
+                        return False
+
+                    def sequence(self):
+                        return self.seq
+
+                    def window_pid(self, _h):
+                        return 1001
+
+                    def clipboard_owner_pid(self):
+                        return owner_pid_val
+
+                    def snapshot(self):
+                        return ClipboardBackup(self.seq, [(13, b"orig")], True, True)
+
+                    def restore(self, _s, _e):
+                        restores_foreign.append(_e)
+                        return True
+
+                class _ClipForeign:
+                    def paste(self):
+                        return "来自其他程序的敏感文本"
+
+                    def copy(self, _v):
+                        pass
+
+                n2 = _NativeForeignOwner()
+                errs2 = []
+                svc2 = HotkeyService(
+                    lambda: cfg,
+                    type("_T", (), {"translate": lambda self, text, *_a: translated_inputs.append(text) or "x"})(),
+                    lambda *_a: None,
+                    errs2.append,
+                    composer_checker=lambda _h: (True, "101|Alice"),
+                    native=n2,
+                    clipboard=_ClipForeign(),
+                    controller=_CtrlPasteRace(n2),
+                    keyboard=_Keys,
+                )
+                with patch("polite_rabbit.win_hook.time.sleep", lambda *_a, **_k: None):
+                    svc2._busy.acquire()
+                    svc2._run(action, 101, 0, cfg)
+                self.assertEqual(translated_inputs, [], f"Foreign/unknown clipboard must never reach translate in action={action}, owner={owner_pid_val}")
+                self.assertEqual(restores_foreign, [], "Must preserve foreign clipboard when owner check aborts")
+                self.assertTrue(errs2)
+
+    def test_round2_h5_unreadable_unicode_mixed_and_custom_0x200_abort(self):
+        from polite_rabbit.win_hook import build_clipboard_backup
+
+        for bad_items in (
+            [(13, None)],
+            [(13, None), (8, b"dib-payload")],
+            [(0x200, None)],
+        ):
+            backup = build_clipboard_backup(bad_items, sequence=7)
+            self.assertFalse(backup.complete, f"Expected incomplete backup for {bad_items}")
+
+    def test_round2_h6_pause_during_final_cache_lookup_and_switch_to_empty_or_translated_chat(self):
+        # 1. Pause triggered inside final persistent_cache.lookup() under _gate -> 0 API calls
+        paused_flag = {"paused": False}
+        api_calls = []
+
+        class SlowCache:
+            def __init__(self):
+                self.lookups = 0
+
+            def lookup(self, _key):
+                self.lookups += 1
+                if self.lookups >= 3:
+                    # Simulate user clicking Pause right during the final cache lookup inside _gate!
+                    paused_flag["paused"] = True
+                return None
+
+            def store(self, *_args):
+                pass
+
+        tr = Translator(
+            client=type("_C", (), {"send": lambda self, **k: api_calls.append(k["text"]) or "译"})(),
+            persistent_cache=SlowCache(),
+        )
+        from polite_rabbit.translator import TranslationCancelled
+
+        with self.assertRaises(TranslationCancelled):
+            tr.translate("Hello world", Config(api_key="k"), "en-zh", should_cancel=lambda: paused_flag["paused"])
+        self.assertEqual(api_calls, [])
+
+        # 2. Switching from busy chat A to empty chat B or already-translated chat C cancels queued batch (0 extra calls)
+        for mode_label in ("empty", "already_translated"):
+            first_started = threading.Event()
+            release_first = threading.Event()
+            calls = []
+
+            class GateClient:
+                def send(self, **kwargs):
+                    calls.append(kwargs["text"])
+                    if len(calls) == 1:
+                        first_started.set()
+                        release_first.wait(2.0)
+                    return f"译:{kwargs['text']}"
+
+            tr2 = Translator(client=GateClient(), max_concurrency=1)
+            snap_a = UIASnapshot(
+                hwnd=101,
+                window_title="WhatsApp",
+                process_name="WhatsApp.exe",
+                window_rect=Rect(20, 40, 640, 580),
+                minimized=False,
+                chat_title="ChatA",
+                container_rect=Rect(220, 100, 620, 500),
+                bubbles=[
+                    UIABubble("ChatA msg one", Rect(240, 120, 460, 160)),
+                    UIABubble("ChatA msg two", Rect(240, 180, 460, 220)),
+                    UIABubble("ChatA msg three", Rect(240, 240, 460, 280)),
+                ],
+                composer_rect=Rect(220, 515, 620, 560),
+                engine_used="known",
+            )
+            if mode_label == "empty":
+                snap_next = UIASnapshot(
+                    hwnd=101,
+                    window_title="WhatsApp",
+                    process_name="WhatsApp.exe",
+                    window_rect=Rect(20, 40, 640, 580),
+                    minimized=False,
+                    chat_title="ChatEmpty",
+                    container_rect=Rect(220, 100, 620, 500),
+                    bubbles=[],
+                    composer_rect=Rect(220, 515, 620, 560),
+                    engine_used="known",
+                )
+            else:
+                # Chat with one message already cached in translator memory cache -> 0 new API calls needed
+                snap_next = UIASnapshot(
+                    hwnd=101,
+                    window_title="WhatsApp",
+                    process_name="WhatsApp.exe",
+                    window_rect=Rect(20, 40, 640, 580),
+                    minimized=False,
+                    chat_title="ChatTranslated",
+                    container_rect=Rect(220, 100, 620, 500),
+                    bubbles=[UIABubble("ChatA msg one", Rect(240, 120, 460, 160))],
+                    composer_rect=Rect(220, 515, 620, 560),
+                    engine_used="known",
+                )
+
+            state = {"snap": snap_a}
+            reader = type("_R", (), {
+                "snapshot": lambda self: state["snap"],
+                "foreground_hwnd": lambda self: 101,
+                "close": lambda self: None,
+            })()
+            cfg_box = {"cfg": Config(api_key="unit-test-key", paused=False)}
+            ctrl = self._make_controller(reader, tr2, cfg_box, {"pos": (0, 0)})
+            ctrl.tick_once()
+            self.assertTrue(first_started.wait(2.0))
+            if mode_label == "already_translated":
+                ctrl.cards[0].translation = "已有译文"
+            state["snap"] = snap_next
+            ctrl.tick_once()
+            release_first.set()
+            time.sleep(0.15)
+            ctrl.drain_ui_queue()
+            self.assertEqual(len(calls), 1, f"mode={mode_label} leaked extra calls={calls}")
+
+    def test_round2_h7_atomic_rollback_on_os_replace_failure_update_and_clear(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            save_config(Config(api_key="original-secret-key"), path)
+            self.assertEqual(load_config(path).api_key, "original-secret-key")
+            targets_after_init = set(list_memory_targets())
+
+            # Scenario 1: os.replace fails during key UPDATE -> original key recovers intact, 0 orphan targets
+            with patch("polite_rabbit.config.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    save_config(Config(api_key="new-secret-key"), path)
+            self.assertEqual(load_config(path).api_key, "original-secret-key")
+            self.assertEqual(set(list_memory_targets()), targets_after_init)
+
+            # Scenario 2: os.replace fails during key CLEAR -> original key recovers intact, 0 orphan targets
+            with patch("polite_rabbit.config.os.replace", side_effect=OSError("permission denied")):
+                with self.assertRaises(OSError):
+                    save_config(Config(api_key=""), path)
+            self.assertEqual(load_config(path).api_key, "original-secret-key")
+            self.assertEqual(set(list_memory_targets()), targets_after_init)
+
+    def test_round2_medium_and_low_regressions(self):
+        import sqlite3
+
+        # 1. Giant bubble (60,40,970,730) on 1024x768 with hover 280x232 -> returns None (0 overlap)
+        giant = Rect(60, 40, 970, 730)
+        work = Rect(0, 0, 1024, 768)
+        self.assertIsNone(place_hover(giant, 280, 232, work))
+
+        # 2. Body accuracy: "Next call, 10:30" and "The sample, sent to Boston" preserved verbatim
+        self.assertEqual(parse_bubble("Next call, 10:30").body, "Next call, 10:30")
+        self.assertEqual(parse_bubble("The sample, sent to Boston").body, "The sample, sent to Boston")
+        # Real metadata with explicit AM/PM or Chinese time period is still stripped
+        self.assertEqual(parse_bubble("Hello there, 10:30 AM").body, "Hello there")
+        self.assertEqual(parse_bubble("Hello there, 下午 4:20").body, "Hello there")
+
+        # 3. Separate cache read/write errors: write success must not erase active read error
+        class FlakyReadCache:
+            def __init__(self):
+                self.fail_read = True
+
+            def lookup(self, _k):
+                if self.fail_read:
+                    raise OSError("read corrupted")
+                return None
+
+            def store(self, *_a):
+                return None
+
+        flaky = FlakyReadCache()
+        tr = Translator(
+            client=type("_C", (), {"send": lambda self, **_k: "ok"})(),
+            persistent_cache=flaky,
+        )
+        tr.translate("Need sample", Config(api_key="k"), "en-zh")
+        self.assertIn("读取异常", tr.persistent_cache_error)
+        # Once read succeeds, error clears
+        flaky.fail_read = False
+        tr.translate("Another sentence", Config(api_key="k"), "en-zh")
+        self.assertEqual(tr.persistent_cache_error, "")
+
+        # 4. SQLite upsert on legacy DB row replaces legacy plaintext source_text with sha256 digest
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "legacy_cache.db"
+            cache = PersistentTranslationCache(db)
+            k = make_cache_key("en-zh", "Legacy plaintext phone 555-9999", "m", "p")
+            cache._conn.execute(
+                "INSERT INTO translations (cache_key, source_text, translated_text, direction, model_name, last_access) VALUES (?, ?, ?, ?, ?, ?);",
+                (k, "Legacy plaintext phone 555-9999", "旧译文", "en-zh", "m", 1),
+            )
+            cache._conn.commit()
+            cache.store(k, "Legacy plaintext phone 555-9999", "新译文", "en-zh", "m")
+            cache.close()
+            conn = sqlite3.connect(db)
+            row = conn.execute("SELECT source_text, translated_text FROM translations WHERE cache_key = ?", (k,)).fetchone()
+            conn.close()
+            self.assertTrue(row[0].startswith("sha256:"))
+            self.assertNotIn("555-9999", row[0])
+            self.assertEqual(row[1], "新译文")
+
+        # 5. toggle_autostart rolls back Windows registry when config save fails
+        from polite_rabbit.app import RabbitApp
+
+        reg_state = {"cmd": '"C:\\Prev\\PoliteRabbit-Win.exe"'}
+
+        def fake_read():
+            return reg_state["cmd"]
+
+        def fake_set(enabled, value_name="PoliteRabbit", command=None):
+            if enabled:
+                reg_state["cmd"] = command or '"C:\\New\\PoliteRabbit-Win.exe"'
+                return True
+            reg_state["cmd"] = ""
+            return False
+
+        fake_app = type("_App", (), {})()
+        fake_app.state = type("_S", (), {
+            "get": lambda self: Config(launch_at_login=True),
+            "replace": lambda self, _c: (_ for _ in ()).throw(OSError("config write failed")),
+        })()
+        fake_app.status_var = type("_V", (), {"set": lambda self, v: setattr(self, "v", v)})()
+        fake_app._refresh_tray = lambda: None
+        with patch("polite_rabbit.app.IS_WINDOWS", True), \
+                patch("polite_rabbit.app.is_autostart_enabled", return_value=True), \
+                patch("polite_rabbit.app.read_autostart_command", side_effect=fake_read), \
+                patch("polite_rabbit.app.set_autostart", side_effect=fake_set):
+            result = RabbitApp.toggle_autostart(fake_app, enabled=False)
+        self.assertTrue(result)
+        self.assertEqual(reg_state["cmd"], '"C:\\Prev\\PoliteRabbit-Win.exe"')
 
 
 if __name__ == "__main__":

@@ -44,6 +44,13 @@ def _use_memory_backend() -> bool:
     return not IS_WINDOWS
 
 
+def _assert_native_target_allowed(target: str) -> None:
+    """Guard native Windows Credential Manager access when running isolated tests."""
+    prefix = os.environ.get("POLITE_RABBIT_TEST_TARGET_PREFIX", "")
+    if prefix and not target.startswith(prefix):
+        raise PermissionError(f"测试隔离模式禁止访问非测试凭据目标：{target}")
+
+
 if IS_WINDOWS:
     class _FILETIME(ctypes.Structure):
         _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
@@ -88,6 +95,7 @@ def save_secret(secret: str, target: str = DEFAULT_CREDENTIAL_TARGET) -> str:
             _MEM_STORE[target] = cleaned
         return make_credential_ref(target)
 
+    _assert_native_target_allowed(target)
     blob = cleaned.encode("utf-16-le")
     buf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
     cred = _CREDENTIALW()
@@ -113,6 +121,7 @@ def load_secret(target: str = DEFAULT_CREDENTIAL_TARGET) -> str:
     if _use_memory_backend():
         with _MEM_LOCK:
             return _MEM_STORE.get(target, "")
+    _assert_native_target_allowed(target)
     ptr = ctypes.POINTER(_CREDENTIALW)()
     if not _advapi32.CredReadW(target, _CRED_TYPE_GENERIC, 0, ctypes.byref(ptr)):
         err = ctypes.get_last_error()
@@ -136,6 +145,7 @@ def delete_secret(target: str = DEFAULT_CREDENTIAL_TARGET) -> None:
         with _MEM_LOCK:
             _MEM_STORE.pop(target, None)
         return
+    _assert_native_target_allowed(target)
     if not _advapi32.CredDeleteW(target, _CRED_TYPE_GENERIC, 0):
         err = ctypes.get_last_error()
         if err != _ERROR_NOT_FOUND:
@@ -146,3 +156,22 @@ def clear_memory_store() -> None:
     """Helper for unit tests running with the in-memory credential backend."""
     with _MEM_LOCK:
         _MEM_STORE.clear()
+
+
+def snapshot_memory_store() -> dict[str, str]:
+    """Return a shallow copy of the in-memory credential store for test isolation."""
+    with _MEM_LOCK:
+        return dict(_MEM_STORE)
+
+
+def restore_memory_store(snapshot: dict[str, str]) -> None:
+    """Restore the in-memory credential store to a prior snapshot."""
+    with _MEM_LOCK:
+        _MEM_STORE.clear()
+        _MEM_STORE.update(snapshot)
+
+
+def list_memory_targets() -> tuple[str, ...]:
+    """Return sorted target names currently stored in the in-memory backend."""
+    with _MEM_LOCK:
+        return tuple(sorted(_MEM_STORE.keys()))

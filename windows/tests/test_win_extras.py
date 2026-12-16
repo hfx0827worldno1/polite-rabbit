@@ -2,6 +2,7 @@ import contextlib
 import os
 import shutil
 import struct
+import subprocess
 import tempfile
 import threading
 import time
@@ -20,6 +21,7 @@ from polite_rabbit.app import (
     should_close_popup,
 )
 from polite_rabbit.config import apply_tone, load_config
+from polite_rabbit.secret_store import restore_memory_store, snapshot_memory_store
 from polite_rabbit.speech import is_speaking, local_speak, playback_cancelled, speak, stop_speaking
 from polite_rabbit.win_hook import (
     ClipboardBackup,
@@ -184,9 +186,17 @@ class PopupGeometryTests(unittest.TestCase):
 
 class AppStateTests(unittest.TestCase):
     def setUp(self):
+        snap = snapshot_memory_store()
+        self.addCleanup(restore_memory_store, snap)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        config_dir = patch.dict(os.environ, {"POLITE_RABBIT_CONFIG_DIR": folder.name})
+        config_dir = patch.dict(
+            os.environ,
+            {
+                "POLITE_RABBIT_CONFIG_DIR": folder.name,
+                "POLITE_RABBIT_USE_MEMORY_CRED": "1",
+            },
+        )
         config_dir.start()
         self.addCleanup(config_dir.stop)
         self.config_file = Path(folder.name) / "config.json"
@@ -269,24 +279,21 @@ class SpeechControlTests(unittest.TestCase):
         self.assertFalse(is_speaking())
 
     def test_windows_powershell_is_created_without_a_console(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "say.txt"
-
-            def fake_mkstemp(suffix=".txt"):
-                fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_TRUNC)
-                return fd, str(target)
-
-            proc = unittest.mock.Mock()
-            proc.poll.return_value = 0
-            proc.returncode = 0
-            proc.wait.return_value = 0
-            with patch("polite_rabbit.speech.sys.platform", "win32"), \
-                    patch("tempfile.mkstemp", fake_mkstemp), \
-                    patch("polite_rabbit.speech.subprocess.Popen", return_value=proc) as popen:
-                local_speak("hello", "en-US-AriaNeural")
-            flags = popen.call_args.kwargs["creationflags"]
-            self.assertEqual(flags & 0x08000000, 0x08000000)
-            self.assertEqual(popen.call_args.args[0][0], "powershell")
+        proc = unittest.mock.Mock()
+        proc.poll.return_value = 0
+        proc.returncode = 0
+        proc.wait.return_value = 0
+        proc.stdin = unittest.mock.Mock()
+        with patch("polite_rabbit.speech.sys.platform", "win32"), \
+                patch("tempfile.mkstemp", side_effect=AssertionError("must not create temp file")), \
+                patch("polite_rabbit.speech.subprocess.Popen", return_value=proc) as popen:
+            local_speak("hello 世界", "en-US-AriaNeural")
+        flags = popen.call_args.kwargs["creationflags"]
+        self.assertEqual(flags & 0x08000000, 0x08000000)
+        self.assertEqual(popen.call_args.args[0][0], "powershell")
+        self.assertEqual(popen.call_args.kwargs["stdin"], subprocess.PIPE)
+        proc.stdin.write.assert_called_once_with("hello 世界".encode("utf-8"))
+        proc.stdin.close.assert_called_once_with()
 
 
 class IconTests(unittest.TestCase):

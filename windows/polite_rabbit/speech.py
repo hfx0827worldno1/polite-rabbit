@@ -114,54 +114,46 @@ def play_audio(audio: bytes) -> None:
 
 
 def local_speak(text: str, voice: str) -> None:
-    """Last-resort on-device voice. `voice` is unused by SAPI and `say`."""
-    import os
-    import tempfile
-    from pathlib import Path
-
+    """Last-resort on-device voice using in-memory stdin pipe (zero temp files on disk)."""
     del voice
     if sys.platform == "darwin":
         subprocess.run(["say", text], check=True, timeout=180)
         return
     if sys.platform != "win32":
         raise RuntimeError("no local voice")
-    descriptor, path = tempfile.mkstemp(suffix=".txt")
-    os.close(descriptor)
+    script = (
+        "Add-Type -AssemblyName System.Speech; "
+        "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; "
+        "$t = [Console]::In.ReadToEnd(); "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$s.Speak($t)"
+    )
+    proc = subprocess.Popen(
+        ["powershell", "-NoProfile", "-Command", script],
+        stdin=subprocess.PIPE,
+        **hidden_process_kwargs(),
+    )
+    _STATE["proc"] = proc
     try:
-        Path(path).write_text(text, encoding="utf-8")
-        env = os.environ.copy()
-        env["POLITE_RABBIT_SAY"] = path
-        script = (
-            "Add-Type -AssemblyName System.Speech; "
-            "$t = Get-Content -Raw -Encoding UTF8 $env:POLITE_RABBIT_SAY; "
-            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-            "$s.Speak($t)"
-        )
-        proc = subprocess.Popen(
-            ["powershell", "-NoProfile", "-Command", script],
-            env=env,
-            **hidden_process_kwargs(),
-        )
-        _STATE["proc"] = proc
-        try:
-            while proc.poll() is None:
-                if playback_cancelled():
-                    proc.terminate()
-                    break
-                try:
-                    proc.wait(timeout=0.1)
-                except subprocess.TimeoutExpired:
-                    continue
-            if proc.returncode not in (0, None) and not playback_cancelled():
-                raise RuntimeError("local voice failed")
-        finally:
-            if _STATE.get("proc") is proc:
-                _STATE["proc"] = None
+        if proc.stdin is not None:
+            try:
+                proc.stdin.write(text.encode("utf-8"))
+                proc.stdin.close()
+            except OSError:
+                pass
+        while proc.poll() is None:
+            if playback_cancelled():
+                proc.terminate()
+                break
+            try:
+                proc.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                continue
+        if proc.returncode not in (0, None) and not playback_cancelled():
+            raise RuntimeError("local voice failed")
     finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+        if _STATE.get("proc") is proc:
+            _STATE["proc"] = None
 
 
 def _play_windows(path: str) -> None:

@@ -1,13 +1,37 @@
 import io
 import json
+import os
 import sys
 import urllib.error
 from email.message import Message
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import unittest
+
+from polite_rabbit.secret_store import restore_memory_store, snapshot_memory_store
+
+_CRED_ENV_PATCH = None
+_CRED_SNAPSHOT = None
+
+
+def setUpModule():
+    global _CRED_ENV_PATCH, _CRED_SNAPSHOT
+    _CRED_SNAPSHOT = snapshot_memory_store()
+    _CRED_ENV_PATCH = patch.dict(os.environ, {"POLITE_RABBIT_USE_MEMORY_CRED": "1"})
+    _CRED_ENV_PATCH.start()
+
+
+def tearDownModule():
+    global _CRED_ENV_PATCH, _CRED_SNAPSHOT
+    if _CRED_ENV_PATCH is not None:
+        _CRED_ENV_PATCH.stop()
+        _CRED_ENV_PATCH = None
+    if _CRED_SNAPSHOT is not None:
+        restore_memory_store(_CRED_SNAPSHOT)
+        _CRED_SNAPSHOT = None
 
 from polite_rabbit.config import (
     BASE_URL,
@@ -227,8 +251,15 @@ class CacheAndConfigTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        missing = Path(tempfile.mkdtemp()) / "missing.json"
-        defaults = load_config(missing)
+        snap = snapshot_memory_store()
+        self.addCleanup(restore_memory_store, snap)
+        env_patch = patch.dict(os.environ, {"POLITE_RABBIT_USE_MEMORY_CRED": "1"})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+        with tempfile.TemporaryDirectory() as missing_dir:
+            missing = Path(missing_dir) / "missing.json"
+            defaults = load_config(missing)
         self.assertEqual(defaults.model, DEFAULT_MODEL)
         self.assertEqual(defaults.prompt_zh_to_en, PROMPT_ZH_TO_EN)
         self.assertEqual(defaults.api_key, "")

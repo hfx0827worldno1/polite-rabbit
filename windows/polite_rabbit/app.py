@@ -12,7 +12,7 @@ from pathlib import Path
 from tkinter import ttk
 
 from . import __version__
-from .autostart import is_autostart_enabled, set_autostart
+from .autostart import is_autostart_enabled, read_autostart_command, set_autostart
 from .cache import PersistentTranslationCache
 from .companion import CompanionController
 from .config import (
@@ -366,7 +366,7 @@ class RabbitApp:
             self.show_translation,
             self.show_error,
             on_status=self.companion.set_capsule_status,
-            composer_checker=self.reader.is_composer_focused,
+            composer_checker=self.reader.composer_context,
         )
         if not service.start():
             return False
@@ -413,13 +413,32 @@ class RabbitApp:
     def toggle_autostart(self, enabled: bool | None = None) -> bool:
         current = is_autostart_enabled() if IS_WINDOWS else self.state.get().launch_at_login
         target = (not current) if enabled is None else bool(enabled)
+        prev_cmd = read_autostart_command() if IS_WINDOWS else ""
+        reg_changed = False
         try:
-            actual = set_autostart(target) if IS_WINDOWS else target
+            if IS_WINDOWS:
+                actual = set_autostart(target)
+                reg_changed = True
+            else:
+                actual = target
             self.state.replace(replace(self.state.get(), launch_at_login=actual))
             self.status_var.set("已开启开机自启" if actual else "已关闭开机自启")
             self._refresh_tray()
             return actual
         except Exception:
+            if IS_WINDOWS and reg_changed:
+                try:
+                    if prev_cmd:
+                        set_autostart(True, command=prev_cmd)
+                    else:
+                        set_autostart(False)
+                    restored = read_autostart_command()
+                    if bool(prev_cmd) != bool(restored):
+                        self.status_var.set("开机自启保存失败且注册表回滚校验未一致，请重试")
+                        return current
+                except Exception:
+                    self.status_var.set("开机自启保存失败，注册表回滚异常，请稍后重试")
+                    return current
             self.status_var.set("开机自启设置失败，请稍后重试")
             return current
 

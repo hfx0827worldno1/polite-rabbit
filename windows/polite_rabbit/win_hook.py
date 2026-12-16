@@ -76,13 +76,11 @@ def build_clipboard_backup(items, sequence: int = 0) -> ClipboardBackup:
             continue
         if not is_copyable_clipboard_format(format_id):
             skipped.append(format_id)
-            if format_id in (3, 9, 14):  # Metafile / Palette graphics handles
-                incomplete = True
+            incomplete = True
             continue
         if not data:
             skipped.append(format_id)
-            if format_id in (8, 15, 17) or format_id >= 0xC000:
-                incomplete = True
+            incomplete = True
             continue
         size = len(data)
         if size <= 0 or size > MAX_CLIPBOARD_BYTES or total + size > MAX_CLIPBOARD_BYTES:
@@ -126,6 +124,7 @@ class NativeWindows:
             "GetWindowThreadProcessId": ([wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
             "GetAsyncKeyState": ([ctypes.c_int], ctypes.c_short),
             "GetClipboardSequenceNumber": ([], wintypes.DWORD),
+            "GetClipboardOwner": ([], wintypes.HWND),
             "OpenClipboard": ([wintypes.HWND], wintypes.BOOL),
             "CloseClipboard": ([], wintypes.BOOL),
             "EnumClipboardFormats": ([wintypes.UINT], wintypes.UINT),
@@ -154,14 +153,10 @@ class NativeWindows:
             function = getattr(self.kernel, name)
             function.argtypes, function.restype = args, result
 
-    def _process_name_for_hwnd(self, handle) -> str:
-        if not handle:
+    def _process_name_for_pid(self, pid_value: int) -> str:
+        if not pid_value:
             return "<unknown>"
-        pid = wintypes.DWORD(0)
-        self.user.GetWindowThreadProcessId(handle, ctypes.byref(pid))
-        if not pid.value:
-            return "<unknown>"
-        proc = self.kernel.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+        proc = self.kernel.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid_value)
         if not proc:
             return "<unknown>"
         try:
@@ -172,6 +167,24 @@ class NativeWindows:
             return "<unknown>"
         finally:
             self.kernel.CloseHandle(proc)
+
+    def window_pid(self, handle) -> int:
+        if not handle:
+            return 0
+        pid = wintypes.DWORD(0)
+        self.user.GetWindowThreadProcessId(handle, ctypes.byref(pid))
+        return int(pid.value)
+
+    def clipboard_owner_pid(self) -> int:
+        owner = self.user.GetClipboardOwner()
+        if not owner:
+            return 0
+        return self.window_pid(owner)
+
+    def _process_name_for_hwnd(self, handle) -> str:
+        if not handle:
+            return "<unknown>"
+        return self._process_name_for_pid(self.window_pid(handle))
 
     def foreground(self):
         handle = self.user.GetForegroundWindow()
@@ -424,27 +437,85 @@ class HotkeyService:
             self.listener.suppress_event()
         return True
 
-    def _guard(self, handle, config, revision=None, *, require_composer: bool = False):
+    def _verify_foreground(self, handle, config, revision=None) -> tuple[str, str]:
         current, title, proc, cls = self._foreground_info()
-        if (self._stopped.is_set() or current != handle or config != self.get_config() or
-                not scope_allows(config.scope, title, process_name=proc, class_name=cls) or
-                (revision is not None and revision != self._physical_events)):
+        if (
+            self._stopped.is_set()
+            or current != handle
+            or config != self.get_config()
+            or not scope_allows(config.scope, title, process_name=proc, class_name=cls)
+            or (revision is not None and revision != self._physical_events)
+        ):
             raise AutomationCancelled("窗口、输入或设置已变化，已取消自动替换；请重新触发。")
+        return proc, cls
+
+    def _guard(
+        self,
+        handle,
+        config,
+        revision=None,
+        *,
+        require_composer: bool = False,
+        expected_context: str | None = None,
+    ) -> str | None:
+        self._verify_foreground(handle, config, revision)
         if require_composer and config.scope == "whatsapp" and self.composer_checker is not None:
-            if not self.composer_checker(handle):
+            res = self.composer_checker(handle)
+            if isinstance(res, tuple):
+                ok, ctx = bool(res[0]), str(res[1])
+            else:
+                ok, ctx = bool(res), ""
+            if not ok:
                 raise AutomationCancelled("当前焦点不在 WhatsApp 消息输入框，已取消自动替换。")
+            if expected_context is not None and ctx != expected_context:
+                raise AutomationCancelled("当前聊天会话或输入框已切换，已取消自动替换。")
+            # Re-verify foreground & physical input AFTER UIA read to close the final-check focus race.
+            self._verify_foreground(handle, config, revision)
+            return ctx if isinstance(res, tuple) else None
+        return None
+
+    def _verify_copy_owner(self, handle, target_proc: str) -> None:
+        if not (hasattr(self.native, "clipboard_owner_pid") and hasattr(self.native, "window_pid")):
+            return
+        owner_pid = self.native.clipboard_owner_pid()
+        target_pid = self.native.window_pid(handle)
+        if not owner_pid or not target_pid:
+            raise AutomationCancelled("剪贴板复制来源无法确认，已取消本次读取。")
+        if owner_pid == target_pid:
+            return
+        # Allow UWP ApplicationFrameHost -> packaged WhatsApp.exe child ownership pair.
+        owner_proc = ""
+        if hasattr(self.native, "_process_name_for_pid"):
+            owner_proc = self.native._process_name_for_pid(owner_pid)
+        t_base = (target_proc or "").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+        o_base = (owner_proc or "").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+        if t_base == "applicationframehost.exe" and o_base == "whatsapp.exe":
+            return
+        raise AutomationCancelled("剪贴板内容来自其他程序，已取消本次读取。")
 
     def _chord(self, key):
         with self.controller.pressed(self.keyboard.Key.ctrl):
             self.controller.press(key)
             self.controller.release(key)
 
-    def _copy(self, handle, config, select_all, *, require_composer: bool = False):
-        self._guard(handle, config, require_composer=require_composer)
+    def _copy(
+        self,
+        handle,
+        config,
+        select_all,
+        *,
+        revision=None,
+        require_composer: bool = False,
+        expected_context: str | None = None,
+    ):
+        self._guard(
+            handle, config, revision,
+            require_composer=require_composer, expected_context=expected_context,
+        )
         raw_snap = self.native.snapshot()
         backup = _coerce_backup(raw_snap)
         if not backup.complete:
-            raise AutomationCancelled("剪贴板包含大图或暂无法完整备份的截图，已取消本次热键以防丢失原图。")
+            raise AutomationCancelled("剪贴板包含大图或暂无法完整备份的内容，已取消本次热键以防丢失原内容。")
         sequence = backup.sequence
         restore_arg = backup if isinstance(raw_snap, ClipboardBackup) else backup.items
         copied_sequence = None
@@ -452,44 +523,88 @@ class HotkeyService:
             if select_all:
                 self._chord("a")
                 time.sleep(0.04)
-            self._guard(handle, config, require_composer=require_composer)
+            target_proc, _ = self._verify_foreground(handle, config, revision)
+            self._guard(
+                handle, config, revision,
+                require_composer=require_composer, expected_context=expected_context,
+            )
+            if self.native.sequence() != sequence:
+                raise AutomationCancelled("复制前剪贴板已被其他程序修改，已取消。")
             self._chord("c")
             for _ in range(60):
-                if self.native.sequence() != sequence:
-                    copied_sequence = self.native.sequence()
+                cur_seq = self.native.sequence()
+                if cur_seq != sequence:
+                    copied_sequence = cur_seq
                     break
                 time.sleep(0.01)
             if copied_sequence is None:
                 return ""
-            self._guard(handle, config, require_composer=require_composer)
+            try:
+                self._verify_copy_owner(handle, target_proc)
+            except AutomationCancelled:
+                copied_sequence = None
+                raise
+            self._guard(
+                handle, config, revision,
+                require_composer=require_composer, expected_context=expected_context,
+            )
+            if self.native.sequence() != copied_sequence:
+                copied_sequence = None
+                raise AutomationCancelled("剪贴板已被其他操作改变，已取消。")
             value = self.clipboard.paste()
             if self.native.sequence() != copied_sequence:
-                raise AutomationCancelled("剪贴板已被其他操作改变，已取消。")
+                copied_sequence = None
+                raise AutomationCancelled("读取剪贴板期间内容已被其他程序改变，已取消。")
+            try:
+                self._verify_copy_owner(handle, target_proc)
+            except AutomationCancelled:
+                copied_sequence = None
+                raise
             return value
         finally:
-            if copied_sequence is not None:
+            if copied_sequence is not None and self.native.sequence() == copied_sequence:
                 self.native.restore(restore_arg, copied_sequence)
 
-    def _paste(self, value, handle, config, revision, *, require_composer: bool = False):
-        self._guard(handle, config, revision, require_composer=require_composer)
+    def _paste(
+        self,
+        value,
+        handle,
+        config,
+        revision,
+        *,
+        require_composer: bool = False,
+        expected_context: str | None = None,
+    ):
+        self._guard(
+            handle, config, revision,
+            require_composer=require_composer, expected_context=expected_context,
+        )
         raw_snap = self.native.snapshot()
         backup = _coerce_backup(raw_snap)
         if not backup.complete:
-            raise AutomationCancelled("剪贴板包含大图或暂无法完整备份的截图，已取消粘贴以防丢失原图。")
+            raise AutomationCancelled("剪贴板包含大图或暂无法完整备份的内容，已取消粘贴以防丢失原内容。")
         restore_arg = backup if isinstance(raw_snap, ClipboardBackup) else backup.items
         sequence = None
         try:
             self.clipboard.copy(value)
             sequence = self.native.sequence()
-            self._guard(handle, config, revision, require_composer=require_composer)
-            if self.native.sequence() != sequence or self.clipboard.paste() != value:
+            self._guard(
+                handle, config, revision,
+                require_composer=require_composer, expected_context=expected_context,
+            )
+            if self.native.sequence() != sequence:
                 sequence = None
                 raise AutomationCancelled("粘贴前剪贴板已被其他程序修改，已取消粘贴。")
+            actual = self.clipboard.paste()
+            if self.native.sequence() != sequence or actual != value:
+                sequence = None
+                raise AutomationCancelled("粘贴校验期间剪贴板已被其他程序修改，已取消粘贴。")
+            self._verify_foreground(handle, config, revision)
             self._chord("v")  # NEVER inject Enter, even for Alt+Enter.
             # Give the target desktop editor time to consume clipboard data before restoring.
             time.sleep(0.35)
         finally:
-            if sequence is not None:
+            if sequence is not None and self.native.sequence() == sequence:
                 self.native.restore(restore_arg, sequence)
 
     def _run(self, action, handle, vk, config):
@@ -501,10 +616,17 @@ class HotkeyService:
                 if time.monotonic() > deadline or self._stopped.is_set():
                     raise AutomationCancelled("请松开热键后再试。")
                 time.sleep(0.01)
-            self._guard(handle, config, require_composer=require_composer)
-            text = self._copy(handle, config, action != "read", require_composer=require_composer)
+            revision = self._physical_events
+            expected_context = self._guard(handle, config, revision, require_composer=require_composer)
+            text = self._copy(
+                handle, config, action != "read",
+                revision=revision, require_composer=require_composer, expected_context=expected_context,
+            )
             if action != "read" and not should_trigger(text, config.hotkey):
-                self._guard(handle, config, require_composer=require_composer)
+                self._guard(
+                    handle, config, revision,
+                    require_composer=require_composer, expected_context=expected_context,
+                )
                 if action == "tab":
                     # Ctrl+A was a probe: collapse the probe selection, then forward Tab.
                     self.controller.tap(self.keyboard.Key.right)
@@ -512,20 +634,31 @@ class HotkeyService:
                 return
             if not text.strip():
                 raise AutomationCancelled("没有复制到选中文字，请先选中文字再按 Alt+Q。")
-            revision = self._physical_events
             if action != "read":
                 self._emit_status("working", "正在转为美式口语…")
             result = self.translator.translate(text, config, "en-zh" if action == "read" else "zh-en")
             if action == "read":
-                self._guard(handle, config)
+                self._guard(handle, config, revision)
                 self.on_result(result, text)
                 return
-            self._guard(handle, config, revision, require_composer=True)
-            current = self._copy(handle, config, True, require_composer=True)
-            self._guard(handle, config, revision, require_composer=True)
+            self._guard(
+                handle, config, revision,
+                require_composer=True, expected_context=expected_context,
+            )
+            current = self._copy(
+                handle, config, True,
+                revision=revision, require_composer=True, expected_context=expected_context,
+            )
+            self._guard(
+                handle, config, revision,
+                require_composer=True, expected_context=expected_context,
+            )
             if current != text:
                 raise AutomationCancelled("输入框内容已变化，已取消自动替换。")
-            self._paste(result, handle, config, revision, require_composer=True)
+            self._paste(
+                result, handle, config, revision,
+                require_composer=True, expected_context=expected_context,
+            )
             self._emit_status("success", "已替换为美式英文 · 回车发送 / Ctrl+Z 撤回")
         except Exception as error:
             from .gemini_client import GeminiError

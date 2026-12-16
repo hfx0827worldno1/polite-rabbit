@@ -16,7 +16,7 @@ _ENGLISH_WORD_RE = re.compile(r"[A-Za-z]+")
 _METADATA_PATTERNS = (
     re.compile(r"[,，]\s*(已读|已送达|已发送|已播放|Read|Delivered|Sent|Played)\s*$", re.IGNORECASE),
     re.compile(
-        r"[,，]\s*(?:已发送给|发送给|发给|sent to)\s*[^,，]{1,80}?(?:收到|发来)?\s*$",
+        r"[,，]\s*(?:已发送给|发送给|发给)\s*[^,，]{1,80}?(?:收到|发来)?\s*$",
         re.IGNORECASE,
     ),
     re.compile(
@@ -30,7 +30,11 @@ _METADATA_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"[,，]\s*(?:上午|下午|晚上)?\s*\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AaPp][Mm])?\s*$",
+        r"[,，]\s*(?:上午|下午|晚上)\s*\d{1,2}:\d{2}(?::\d{2})?\s*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"[,，]\s*\d{1,2}:\d{2}(?::\d{2})?\s*[AaPp][Mm]\s*$",
         re.IGNORECASE,
     ),
     re.compile(

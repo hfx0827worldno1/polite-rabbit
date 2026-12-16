@@ -90,6 +90,7 @@ class PersistentTranslationCache:
                 INSERT INTO translations (cache_key, source_text, translated_text, direction, model_name, last_access)
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(cache_key) DO UPDATE SET
+                  source_text = excluded.source_text,
                   translated_text = excluded.translated_text,
                   last_access = excluded.last_access;
                 """,
