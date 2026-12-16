@@ -1,0 +1,241 @@
+"""Real Windows cross-process COM UIA + non-activating companion integration tests.
+
+Runs automatically on GitHub Actions `windows-latest` runners (and real Windows PCs).
+Skipped cleanly on macOS/Linux.
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import tkinter as tk
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from polite_rabbit.autostart import is_autostart_enabled, set_autostart
+from polite_rabbit.cache import PersistentTranslationCache
+from polite_rabbit.companion import CompanionController, monitor_work_area_for_rect
+from polite_rabbit.config import Config
+from polite_rabbit.translator import Translator
+from polite_rabbit.uia_reader import WhatsAppUIAReader, WindowsUIABackend
+
+_GWL_EXSTYLE = -20
+_WS_EX_NOACTIVATE = 0x08000000
+_WS_EX_TOOLWINDOW = 0x00000080
+_WS_EX_TRANSPARENT = 0x00000020
+
+
+def _get_exstyle(hwnd: int) -> int:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+    fn = user32.GetWindowLongPtrW if is_64 else user32.GetWindowLongW
+    fn.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    fn.restype = ctypes.c_ssize_t
+    return int(fn(hwnd, _GWL_EXSTYLE))
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows-only live cross-process UIA test")
+class WindowsCrossProcessUIAIntegrationTests(unittest.TestCase):
+    HOST_TITLE = "WhatsApp - CI CrossProcess Mock"
+
+    def setUp(self):
+        host_script = Path(__file__).resolve().parent / "mock_whatsapp_host.py"
+        self.proc = subprocess.Popen(
+            [sys.executable, str(host_script), self.HOST_TITLE, "60", "60", "880", "620"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        ready = self.proc.stdout.readline().strip()
+        if not ready.startswith("READY "):
+            err = self.proc.stderr.read()
+            self.proc.kill()
+            self.fail(f"Mock host failed to start: ready={ready!r}, stderr={err!r}")
+        _, hwnd_s, pid_s = ready.split()
+        self.host_hwnd = int(hwnd_s)
+        self.host_pid = int(pid_s)
+        self.assertNotEqual(self.host_pid, os.getpid())
+        time.sleep(0.25)
+
+    def tearDown(self):
+        if self.proc.poll() is None:
+            try:
+                self.proc.stdin.write("QUIT\n")
+                self.proc.stdin.flush()
+                self.proc.wait(timeout=3)
+            except Exception:
+                self.proc.kill()
+
+    def _send_host(self, command: str) -> str:
+        self.proc.stdin.write(command + "\n")
+        self.proc.stdin.flush()
+        reply = self.proc.stdout.readline().strip()
+        time.sleep(0.15)
+        return reply
+
+    def test_cross_process_uia_sidebar_follow_edge_guard_hover_cache_and_diagnostics(self):
+        backend = WindowsUIABackend()
+        reader = WhatsAppUIAReader(backend=backend, host_title_override=self.HOST_TITLE)
+        self.addCleanup(reader.close)
+
+        # 1. Cross-process COM UIA read & dual-engine extraction
+        snap = reader.snapshot()
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap.hwnd, self.host_hwnd)
+        self.assertGreater(snap.node_count, 5)
+        self.assertGreaterEqual(len(snap.bubbles), 3)
+        self.assertIsNotNone(snap.composer_rect)
+        texts = [b.text for b in snap.bubbles]
+        self.assertTrue(any("griddle sample" in t for t in texts), f"bubbles={texts}")
+        self.assertTrue(any("TikTok Shop link" in t for t in texts), f"bubbles={texts}")
+
+        # 2. Live companion sidebar + capsule + hover + SQLite cache
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "cache.db"
+            api_calls: list[str] = []
+
+            class FakeClient:
+                def send(self, **kwargs):
+                    api_calls.append(kwargs["text"])
+                    return f"中文译文:{kwargs['text'][:16]}"
+
+            cache1 = PersistentTranslationCache(db_path)
+            self.addCleanup(cache1.close)
+            translator = Translator(client=FakeClient(), persistent_cache=cache1)
+
+            cfg_box = {"cfg": Config(api_key="unit-test-key", display_mode="sidebar", read_scope="incoming_only")}
+            cursor_box = {"pos": (0, 0)}
+
+            root = tk.Tk()
+            root.withdraw()
+            self.addCleanup(root.destroy)
+
+            # Wrap reader so foreground check always sees host_hwnd even on headless CI desktop
+            class ForegroundAwareReader(WhatsAppUIAReader):
+                def foreground_hwnd(self_inner):
+                    return self.host_hwnd
+
+            live_reader = ForegroundAwareReader(backend=backend, host_title_override=self.HOST_TITLE)
+            controller = CompanionController(
+                root,
+                get_config=lambda: cfg_box["cfg"],
+                update_config=lambda c: cfg_box.__setitem__("cfg", c),
+                translator=translator,
+                open_settings=lambda: None,
+                on_copy=lambda _t: None,
+                on_speak=lambda _t: None,
+                reader=live_reader,
+                cursor_provider=lambda: cursor_box["pos"],
+            )
+            self.addCleanup(controller.stop)
+
+            # First tick: sidebar docks flush to right of host window & capsule sits above EDIT composer
+            snap1 = controller.tick_once()
+            root.update()
+            self.assertIsNotNone(snap1)
+            self.assertTrue(controller.sidebar.visible)
+            self.assertEqual(controller.sidebar.dock_side, "right")
+            self.assertEqual(controller.sidebar.last_rect.left, snap1.window_rect.right + 2)
+
+            # Verify non-activating extended Win32 styles
+            sb_style = _get_exstyle(controller.sidebar.hwnd)
+            self.assertEqual(sb_style & _WS_EX_NOACTIVATE, _WS_EX_NOACTIVATE)
+            self.assertEqual(sb_style & _WS_EX_TOOLWINDOW, _WS_EX_TOOLWINDOW)
+
+            # Verify status capsule is placed above composer and is click-through
+            self.assertTrue(controller.capsule.visible)
+            self.assertLessEqual(controller.capsule.last_rect.bottom, snap1.composer_rect.top)
+            cap_style = _get_exstyle(controller.capsule.hwnd)
+            self.assertEqual(cap_style & _WS_EX_TRANSPARENT, _WS_EX_TRANSPARENT)
+
+            # Wait for background translation of the 2 incoming English bubbles (URL + Photo + outgoing filtered)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                root.update()
+                if controller.cards and all(c.translation for c in controller.cards):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(len(controller.cards), 2, f"cards={controller.cards}")
+            self.assertTrue(all(c.translation and c.translation.startswith("中文译文:") for c in controller.cards))
+            self.assertEqual(len(api_calls), 2)
+
+            # 3. Move host window -> sidebar follows to new right coordinate
+            self.assertEqual(self._send_host("MOVE 140 90 860 600"), "MOVED")
+            snap2 = controller.tick_once()
+            root.update()
+            self.assertGreater(snap2.window_rect.left, snap1.window_rect.left)
+            self.assertEqual(controller.sidebar.last_rect.left, snap2.window_rect.right + 2)
+
+            # 4. Push host window against right screen edge -> anti-overflow inside_right protection triggers
+            work = monitor_work_area_for_rect(snap2.window_rect)
+            edge_x = max(work.left, work.right - 860)
+            self.assertEqual(self._send_host(f"MOVE {edge_x} 80 860 600"), "MOVED")
+            controller.tick_once()
+            root.update()
+            self.assertEqual(controller.sidebar.dock_side, "inside_right")
+            self.assertLessEqual(controller.sidebar.last_rect.right, work.right)
+            self.assertGreaterEqual(controller.sidebar.last_rect.left, work.left)
+
+            # 5. Switch to hover mode -> 150ms hover over first bubble shows floating Chinese card without overlapping
+            controller.set_display_mode("hover")
+            controller.tick_once()
+            root.update()
+            self.assertFalse(controller.sidebar.visible)
+            target_hit = controller.hits[0]
+            cursor_box["pos"] = (int(target_hit.rect.mid_x), int(target_hit.rect.mid_y))
+            controller.mouse_tick()
+            time.sleep(0.18)
+            controller.mouse_tick()
+            root.update()
+            self.assertTrue(controller.hover.visible)
+            self.assertEqual(controller.hover.last_rect.intersection_area(target_hit.rect), 0)
+            self.assertLessEqual(controller.hover.last_rect.right, work.right)
+
+            # Move cursor away -> hover card disappears after 120ms
+            cursor_box["pos"] = (0, 0)
+            controller.mouse_tick()
+            time.sleep(0.16)
+            controller.mouse_tick()
+            root.update()
+            self.assertFalse(controller.hover.visible)
+
+            # 6. Persistent SQLite cache survives fresh instance without extra API calls
+            cache2 = PersistentTranslationCache(db_path)
+            self.addCleanup(cache2.close)
+            translator2 = Translator(client=FakeClient(), persistent_cache=cache2)
+            for card in controller.cards:
+                re_val = translator2.translate(card.source, cfg_box["cfg"], "en-zh")
+                self.assertEqual(re_val, card.translation)
+            self.assertEqual(len(api_calls), 2)
+
+            # 7. Diagnostics export on real Windows produces redacted, key-free report
+            diag_path = reader.export_diagnostics(Path(tmp) / "live_diag.txt")
+            diag_text = diag_path.read_text(encoding="utf-8")
+            self.assertIn(f"window_hwnd=0x{self.host_hwnd:X}", diag_text)
+            self.assertIn("bubbles_found=", diag_text)
+            self.assertIn("skeleton=", diag_text)
+            self.assertNotIn("griddle sample", diag_text)
+            self.assertNotIn("unit-test-key", diag_text)
+
+    def test_windows_autostart_registry_roundtrip(self):
+        test_name = f"PoliteRabbitCITest_{os.getpid()}"
+        try:
+            self.assertFalse(is_autostart_enabled(test_name))
+            self.assertTrue(set_autostart(True, value_name=test_name, command='"C:\\PoliteRabbit-Win.exe"'))
+            self.assertTrue(is_autostart_enabled(test_name))
+            self.assertFalse(set_autostart(False, value_name=test_name))
+            self.assertFalse(is_autostart_enabled(test_name))
+        finally:
+            set_autostart(False, value_name=test_name)
+
+
+if __name__ == "__main__":
+    unittest.main()

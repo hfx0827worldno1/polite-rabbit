@@ -1,10 +1,11 @@
-"""Pure translation rules and bounded, memory-only LRU/TTL cache."""
+"""Translation service with persistent SQLite cache, in-flight dedup, and concurrency gate."""
 from __future__ import annotations
 
 import threading
 import time
 from collections import OrderedDict
 
+from .cache import PersistentTranslationCache, make_cache_key
 from .config import Config, resolve_zh_prompt
 from .gemini_client import GeminiClient
 
@@ -20,6 +21,8 @@ def should_trigger(text: str, hotkey: str) -> bool:
 
 
 class TranslationCache:
+    """Bounded, memory-only LRU/TTL cache kept for backward compatibility and lightweight tests."""
+
     def __init__(self, maxsize: int = 128, ttl: float = 300, clock=time.monotonic):
         if maxsize < 1 or ttl <= 0:
             raise ValueError("缓存容量和有效期必须为正数。")
@@ -51,10 +54,30 @@ class TranslationCache:
             self._items.clear()
 
 
+class _InflightSlot:
+    def __init__(self):
+        self.event = threading.Event()
+        self.result: str | None = None
+        self.error: BaseException | None = None
+
+
 class Translator:
-    def __init__(self, client=None, cache=None):
+    def __init__(
+        self,
+        client=None,
+        cache=None,
+        *,
+        persistent_cache: PersistentTranslationCache | None = None,
+        max_concurrency: int = 2,
+        throttle_seconds: float = 0.0,
+    ):
         self.client = client if client is not None else GeminiClient()
         self.cache = cache if cache is not None else TranslationCache()
+        self.persistent_cache = persistent_cache
+        self._gate = threading.BoundedSemaphore(max(1, int(max_concurrency)))
+        self._throttle_seconds = max(0.0, float(throttle_seconds))
+        self._inflight_lock = threading.Lock()
+        self._inflight: dict[str, _InflightSlot] = {}
 
     def translate(self, text: str, config: Config, direction: str | None = None) -> str:
         text = text.strip()
@@ -64,11 +87,81 @@ class Translator:
         if direction not in ("zh-en", "en-zh"):
             raise ValueError("翻译方向不正确。")
         prompt = resolve_zh_prompt(config) if direction == "zh-en" else config.prompt_en_to_zh
-        key = (config.model, prompt, direction, text)
-        cached = self.cache.get(key)
+        mem_key = (config.model, prompt, direction, text)
+        disk_key = make_cache_key(direction, text, config.model, prompt)
+
+        cached = self._lookup_caches(mem_key, disk_key)
         if cached is not None:
             return cached
-        value = self.client.send(api_key=config.api_key, model=config.model,
-                                 system_prompt=prompt, text=text)
-        self.cache.put(key, value)
-        return value
+
+        # In-flight deduplication: concurrent callers for the same sentence share one API request.
+        with self._inflight_lock:
+            existing = self._inflight.get(disk_key)
+            if existing is None:
+                slot = _InflightSlot()
+                self._inflight[disk_key] = slot
+                leader = True
+            else:
+                slot = existing
+                leader = False
+
+        if not leader:
+            slot.event.wait()
+            if slot.error is not None:
+                raise slot.error
+            return slot.result or ""
+
+        try:
+            cached = self._lookup_caches(mem_key, disk_key)
+            if cached is not None:
+                slot.result = cached
+                return cached
+            with self._gate:
+                cached = self._lookup_caches(mem_key, disk_key)
+                if cached is not None:
+                    slot.result = cached
+                    return cached
+                value = self.client.send(
+                    api_key=config.api_key,
+                    model=config.model,
+                    system_prompt=prompt,
+                    text=text,
+                )
+                self._store_caches(mem_key, disk_key, text, value, direction, config.model)
+                if self._throttle_seconds > 0:
+                    time.sleep(self._throttle_seconds)
+            slot.result = value
+            return value
+        except BaseException as error:
+            slot.error = error
+            raise
+        finally:
+            slot.event.set()
+            with self._inflight_lock:
+                if self._inflight.get(disk_key) is slot:
+                    del self._inflight[disk_key]
+
+    def _lookup_caches(self, mem_key, disk_key: str) -> str | None:
+        if self.cache is not None:
+            value = self.cache.get(mem_key)
+            if value is not None:
+                return value
+        if self.persistent_cache is not None:
+            try:
+                value = self.persistent_cache.lookup(disk_key)
+            except Exception:
+                value = None
+            if value is not None:
+                if self.cache is not None:
+                    self.cache.put(mem_key, value)
+                return value
+        return None
+
+    def _store_caches(self, mem_key, disk_key: str, source: str, value: str, direction: str, model: str) -> None:
+        if self.cache is not None:
+            self.cache.put(mem_key, value)
+        if self.persistent_cache is not None:
+            try:
+                self.persistent_cache.store(disk_key, source, value, direction, model)
+            except Exception:
+                pass

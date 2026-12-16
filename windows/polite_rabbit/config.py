@@ -19,6 +19,11 @@ PROMPT_SUPPORT = "You are a calm customer-support agent writing to buyers on Ama
 HOTKEYS = ("Alt+Enter", "smartTab", "Alt+T")
 SCOPES = ("whatsapp", "global")
 TONES = ("california", "business", "support", "custom")
+DISPLAY_MODES = ("sidebar", "hover")
+READ_SCOPES = ("incoming_only", "both")
+SIDEBAR_DEFAULT_WIDTH = 320
+SIDEBAR_MIN_WIDTH = 280
+SIDEBAR_MAX_WIDTH = 420
 TONE_LABELS = {
     "california": "加州达人轻松风",
     "business": "商务正式风",
@@ -27,6 +32,30 @@ TONE_LABELS = {
 }
 READ_HOTKEY = "Alt+Q"
 REQUEST_TIMEOUT = 12
+
+
+def clamp_sidebar_width(width: int | float) -> int:
+    try:
+        value = int(round(float(width)))
+    except (TypeError, ValueError):
+        return SIDEBAR_DEFAULT_WIDTH
+    return max(SIDEBAR_MIN_WIDTH, min(SIDEBAR_MAX_WIDTH, value))
+
+
+def model_short_label(model: str) -> str:
+    if "3.8" in model:
+        return "Gemini 3.8"
+    if "3.6" in model:
+        return "Gemini 3.6"
+    if "3.5" in model:
+        return "Gemini 3.5"
+    return model
+
+
+def hotkey_display_label(hotkey: str) -> str:
+    if hotkey == "smartTab":
+        return "Tab"
+    return hotkey
 
 
 def prompt_for_tone(tone: str) -> str:
@@ -87,15 +116,27 @@ def config_from_form(previous: "Config", *, api_key: str, model: str, hotkey: st
     return apply_tone(replace(draft, tone="custom", custom_prompt_zh_to_en=edited_zh), "custom")
 
 
-def config_path() -> Path:
+def data_dir() -> Path:
     override = os.environ.get("POLITE_RABBIT_CONFIG_DIR")
     if override:
-        return Path(override).expanduser() / "config.json"
+        return Path(override).expanduser()
     if sys.platform == "win32":
         root = Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming"))
     else:
         root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    return root / "PoliteRabbit" / "config.json"
+    return root / "PoliteRabbit"
+
+
+def config_path() -> Path:
+    return data_dir() / "config.json"
+
+
+def cache_db_path() -> Path:
+    return data_dir() / "cache.db"
+
+
+def diagnostics_dir() -> Path:
+    return data_dir() / "diagnostics"
 
 
 @dataclass(frozen=True)
@@ -108,16 +149,37 @@ class Config:
     prompt_zh_to_en: str = PROMPT_ZH_TO_EN
     tone: str = "california"
     custom_prompt_zh_to_en: str = ""
+    display_mode: str = DISPLAY_MODES[0]
+    read_scope: str = READ_SCOPES[0]
+    paused: bool = False
+    sidebar_width: int = SIDEBAR_DEFAULT_WIDTH
+    launch_at_login: bool = False
 
     def validate(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", self.model):
             raise ValueError("模型名格式不正确。")
         if self.hotkey not in HOTKEYS or self.scope not in SCOPES or self.tone not in TONES:
             raise ValueError("热键或作用范围不正确。")
+        if self.display_mode not in DISPLAY_MODES or self.read_scope not in READ_SCOPES:
+            raise ValueError("伴读模式或翻译范围不正确。")
+        if not isinstance(self.paused, bool) or not isinstance(self.launch_at_login, bool):
+            raise ValueError("开关配置不正确。")
+        if isinstance(self.sidebar_width, bool) or not isinstance(self.sidebar_width, int):
+            raise ValueError("伴读栏宽度不正确。")
+        if not (SIDEBAR_MIN_WIDTH <= self.sidebar_width <= SIDEBAR_MAX_WIDTH):
+            raise ValueError("伴读栏宽度超出范围。")
         if not self.prompt_en_to_zh.strip() or not self.prompt_zh_to_en.strip():
             raise ValueError("两个 Prompt 都不能为空。")
         if "\r" in self.api_key or "\n" in self.api_key:
             raise ValueError("API Key 不能含换行。")
+
+    @property
+    def footer_text(self) -> str:
+        return f"{hotkey_display_label(self.hotkey)} 输入框中译英 · {model_short_label(self.model)}"
+
+    @property
+    def idle_capsule_text(self) -> str:
+        return f"中文 → 美式口语 · {hotkey_display_label(self.hotkey)}"
 
 
 def load_config(path: Path | None = None) -> Config:
@@ -126,13 +188,31 @@ def load_config(path: Path | None = None) -> Config:
         return Config()
     try:
         raw = json.loads(location.read_text(encoding="utf-8"))
-        fields = ("api_key", "model", "hotkey", "scope", "prompt_en_to_zh", "prompt_zh_to_en",
-                  "tone", "custom_prompt_zh_to_en")
-        values = {key: raw[key] for key in fields if key in raw}
-        if not all(isinstance(value, str) for value in values.values()):
+        if not isinstance(raw, dict):
             raise ValueError()
+        str_fields = (
+            "api_key", "model", "hotkey", "scope", "prompt_en_to_zh", "prompt_zh_to_en",
+            "tone", "custom_prompt_zh_to_en", "display_mode", "read_scope",
+        )
+        bool_fields = ("paused", "launch_at_login")
+        values: dict[str, object] = {}
+        for key in str_fields:
+            if key in raw:
+                if not isinstance(raw[key], str):
+                    raise ValueError()
+                values[key] = raw[key]
+        for key in bool_fields:
+            if key in raw:
+                if not isinstance(raw[key], bool):
+                    raise ValueError()
+                values[key] = raw[key]
+        if "sidebar_width" in raw:
+            width = raw["sidebar_width"]
+            if isinstance(width, bool) or not isinstance(width, (int, float)):
+                raise ValueError()
+            values["sidebar_width"] = clamp_sidebar_width(width)
         if "tone" not in values:
-            values["tone"] = detect_tone(values.get("prompt_zh_to_en", PROMPT_ZH_TO_EN))
+            values["tone"] = detect_tone(str(values.get("prompt_zh_to_en", PROMPT_ZH_TO_EN)))
         if values.get("tone") == "custom" and not values.get("custom_prompt_zh_to_en"):
             values["custom_prompt_zh_to_en"] = values.get("prompt_zh_to_en", "")
         result = Config(**values)

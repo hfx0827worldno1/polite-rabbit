@@ -1,43 +1,38 @@
-# 礼貌兔兔 Windows
+# 礼貌兔兔 Windows v1.1.0
 
-给 Windows 用的桌面小工具。在输入框里把中文换成加州口语英文，选中英文则弹出大白话中文。不会自动按回车。
+贴靠微软商店官方 WhatsApp 桌面版的窗外只读伴读翻译助手：绝不注入目标进程、绝不做内置浏览器套壳扫码登录、绝不自动按回车发送。
 
-## 界面示意图（按实际代码 1:1 绘制）
+## v1.1.0 核心能力（1:1 对齐 Mac 原版）
 
-| 礼貌兔兔设置窗 + 右下角系统托盘 | 置顶译文浮窗（📌 钉住 + 3 语气重翻 + 朗读） |
-| :---: | :---: |
-| ![Windows 设置窗与托盘示意图](assets/preview_win_settings.png) | ![Windows 置顶浮窗示意图](assets/preview_win_popup.png) |
+1. **右侧无缝吸附伴读栏（默认主力）**：
+   - 无焦点抢占（`WS_EX_NOACTIVATE`）紧贴官方 WhatsApp 主窗口右边缘，随窗口移动/缩放自动跟随，最小化或切后台自动隐藏，靠屏幕右边缘空间不足时自动触发防出屏内嵌吸附。
+   - 原生 COM `IUIAutomation` + 启发式列表气泡双引擎只读抓取可见英文气泡，支持「仅对方 | 双向」、「侧栏 | 悬停」、暂停与设置一键切换。
+2. **鼠标悬停气泡中文浮窗**：
+   - 切至「悬停」模式后，鼠标停在英文气泡上约 150ms 自动弹出中文浮窗（含复制与朗读按钮），移开自动消失，支持高分屏与多显示器 DPI 坐标对齐且绝不遮挡原气泡。
+3. **输入框上方轻量状态胶囊与三语气无损替换**：
+   - 完整保留 `Alt+Enter` / 智能 `Tab` / `Alt+T` 中译美式口语（加州达人轻松风 / 商务正式风 / 售后安抚客服风 / 自定义）原地替换与 `Alt+Q` 划词浮窗、Edge 拟人朗读。
+   - 输入框上方实时浮现轻量鼠标穿透状态胶囊，剪贴板含截图（含 `CF_DIB` / `CF_BITMAP`）亦可无损还原，严禁自动按回车发送。
+4. **本机 SQLite 持久化译文缓存**：
+   - 译文永久缓存于 `%APPDATA%\PoliteRabbit\cache.db`（WAL + LRU 10,000 条 + 并发去重），同一句话永久只调用一次 Gemini 接口。
+5. **开机自启、完整托盘菜单与控件树诊断导出**：
+   - 单实例互斥防双开、托盘一键切伴读/悬停/仅对方与双向/三语气/暂停/开机自启（`HKCU\...\Run`），并内置「一键导出控件树诊断日志」（全脱敏骨架、零密钥）。
 
 ## 怎么用
 
-1. 安装 Python 3.11+，在本目录执行 `python -m pip install -r requirements.txt`。
-2. 运行 `python main.py`。第一次会打开「礼貌兔兔设置」。托盘图标是兔兔原图。Windows 上如果已经有一个在跑，再开一次会提示「礼貌兔兔已经在后台运行啦，请看右下角托盘图标」，然后退出，避免两个进程同时抢键盘。
-3. 填入 Gemini API Key，点「测试连通性」，再点「保存」。配置写在 `%APPDATA%\PoliteRabbit\config.json`（含 Key、模型、热键、作用范围和 Prompt）。
-4. 默认只在窗口标题含 WhatsApp 时生效，可在设置里改成「全局」。
-5. 热键：
-   - `Alt+Enter`：输入框中文原地换成英文（也可改成 `Tab`，仅当内容含中文；或 `Alt+T`）
-   - `Alt+Q`：把选中的英文翻成中文浮窗
-6. 浮窗可以点「📌 钉住」，钉住后切回聊天窗口也不会消失，方便边看长译文边打字。三个语气按钮会标出当前语气（前面带 `●`）。原文里有中文时，点语气会立刻用新语气重翻。喇叭在朗读时变成「停止」，再点一次就停下；关掉浮窗也会停。
-7. 中译英默认是「加州达人轻松风」。设置里可以换成「商务正式风」或「售后安抚客服风」。改过的中译英 Prompt 会当作自定义保留。朗读优先用免费的 Edge 拟人声；Windows 上系统语音不再闪黑框。失败时只提示「朗读暂时不可用」。
+1. 直接运行单文件成品 `PoliteRabbit-Win.exe`（或源码运行 `python -m pip install -r requirements.txt && python main.py`）。
+2. 首次启动打开「礼貌兔兔设置」，填入 Gemini API Key，点「测试连通性」（验证通过自动保存）再点「保存」。配置保存在 `%APPDATA%\PoliteRabbit\config.json`，缓存保存在 `%APPDATA%\PoliteRabbit\cache.db`。
+3. 打开微软商店官方 WhatsApp 桌面版，伴读栏即自动贴靠右侧并翻译当前屏幕气泡；在输入框输入中文后按 `Alt+Enter`（或自选热键）原地转为美式英文，核对后再手动按回车发送。
 
-替换过程是 `Ctrl+A` → `Ctrl+C` → 翻译 → `Ctrl+V`，随后恢复原来的剪贴板。剪贴板里如果还留着截图，热键会跳过那张图、继续翻译，不再整段罢工。高分屏和多显示器下，浮窗会留在鼠标所在屏幕的工作区内。
+## 本地自检与云端打包
 
-## 打包
+```bash
+python3 -m unittest discover -s tests -v
+```
 
-兔兔图标在 `assets/polite_rabbit.ico`（含 16/32/48/64/128/256）和 `assets/polite_rabbit_64.png`。需要重做时，在本目录执行 `python scripts/make_icon.py`（只读取 Mac 原版 PNG，不改那个目录）。
-
-在 Windows 上执行：
+在 Windows 上打包单文件 exe：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build_win.ps1
 ```
 
-脚本会带上 `--icon assets/polite_rabbit.ico` 和 `--add-data "assets;assets"`。产物是 `dist\PoliteRabbit-Win.exe`。
-
-推到 GitHub 后，`.github/workflows/build-windows.yml` 会在 `windows-latest` 上先跑单测、核对图标，再打出同一个 exe，并放到 Actions 的 Artifact `PoliteRabbit-Win` 里。
-
-本地自检（不要弹出真实窗口）：
-
-```bash
-python3 -m unittest discover -s tests -v
-```
+推到 GitHub 总仓 `hfx0827worldno1/polite-rabbit` 后，`.github/workflows/build-windows.yml` 会在云端真实 Windows（`windows-latest`）自动执行全量单测、跨进程 COM UIA 模拟宿主实测、单文件 `PoliteRabbit-Win.exe` 编译及 `--self-check` 冒烟核验。

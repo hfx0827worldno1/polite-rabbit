@@ -1,4 +1,4 @@
-"""托盘、设置窗和划词浮窗。热键依赖只在 Windows 启动时导入。"""
+"""托盘、设置窗、划词浮窗与 WhatsApp 窗外伴读总入口。热键依赖只在 Windows 启动时导入。"""
 from __future__ import annotations
 
 import ctypes
@@ -10,9 +10,14 @@ from dataclasses import replace
 from pathlib import Path
 from tkinter import ttk
 
+from .autostart import is_autostart_enabled, set_autostart
+from .cache import PersistentTranslationCache
+from .companion import CompanionController
 from .config import (
     DEFAULT_MODEL,
+    DISPLAY_MODES,
     HOTKEYS,
+    READ_SCOPES,
     SCOPES,
     TONE_LABELS,
     Config,
@@ -24,6 +29,7 @@ from .config import (
 from .gemini_client import GeminiClient, GeminiError
 from .speech import is_speaking, speak, stop_speaking
 from .translator import Translator, contains_chinese
+from .uia_reader import WhatsAppUIAReader
 from .win_hook import IS_WINDOWS, HotkeyService
 
 _MUTEX_HANDLE = None
@@ -190,6 +196,7 @@ def _apply_window_icon(window) -> None:
 def _cursor_position() -> tuple[int, int]:
     if sys.platform != "win32":
         return 120, 120
+
     class Point(ctypes.Structure):
         _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
@@ -216,11 +223,31 @@ def _tray_image():
 
 
 class RabbitApp:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, *, reader: WhatsAppUIAReader | None = None):
         self.root = root
         self.state = AppState()
-        self.translator = Translator()
+        self.persistent_cache: PersistentTranslationCache | None = None
+        try:
+            self.persistent_cache = PersistentTranslationCache()
+        except Exception:
+            self.persistent_cache = None
         self.client = GeminiClient()
+        self.translator = Translator(
+            client=self.client,
+            persistent_cache=self.persistent_cache,
+            throttle_seconds=0.35,
+        )
+        self.reader = reader or WhatsAppUIAReader()
+        self.companion = CompanionController(
+            root,
+            get_config=self.state.get,
+            update_config=self._update_config_safe,
+            translator=self.translator,
+            open_settings=self.open_settings,
+            on_copy=self.copy_text,
+            on_speak=self.speak_background,
+            reader=self.reader,
+        )
         self.hotkeys: HotkeyService | None = None
         self.icon = None
         self.settings: tk.Toplevel | None = None
@@ -232,12 +259,182 @@ class RabbitApp:
         _apply_window_icon(root)
         root.protocol("WM_DELETE_WINDOW", self.quit)
 
+    def _update_config_safe(self, config: Config) -> None:
+        try:
+            self.state.replace(config)
+        except (ValueError, OSError) as error:
+            self.status_var.set(str(error) if isinstance(error, ValueError) else "配置保存失败")
+            return
+        self._refresh_tray()
+
+    def _refresh_tray(self) -> None:
+        if self.icon is not None:
+            try:
+                self.icon.update_menu()
+            except Exception:
+                pass
+
     def start_hotkeys(self) -> bool:
-        service = HotkeyService(self.state.get, self.translator, self.show_translation, self.show_error)
+        service = HotkeyService(
+            self.state.get,
+            self.translator,
+            self.show_translation,
+            self.show_error,
+            on_status=self.companion.set_capsule_status,
+        )
         if not service.start():
             return False
         self.hotkeys = service
         return True
+
+    def start_companion(self) -> None:
+        self.companion.start()
+
+    def copy_text(self, text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(cleaned)
+            self.root.update()
+        except Exception:
+            pass
+
+    def speak_background(self, text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        stop_speaking()
+        threading.Thread(target=lambda: speak(cleaned), daemon=True).start()
+
+    def set_display_mode(self, mode: str) -> None:
+        if mode not in DISPLAY_MODES:
+            return
+        self.companion.set_display_mode(mode)
+        self._refresh_tray()
+
+    def set_read_scope(self, scope: str) -> None:
+        if scope not in READ_SCOPES:
+            return
+        self.companion.set_read_scope(scope)
+        self._refresh_tray()
+
+    def toggle_pause(self) -> None:
+        self.companion.toggle_pause()
+        self._refresh_tray()
+
+    def toggle_autostart(self, enabled: bool | None = None) -> bool:
+        current = is_autostart_enabled() if IS_WINDOWS else self.state.get().launch_at_login
+        target = (not current) if enabled is None else bool(enabled)
+        try:
+            actual = set_autostart(target) if IS_WINDOWS else target
+            self.state.replace(replace(self.state.get(), launch_at_login=actual))
+            self.status_var.set("已开启开机自启" if actual else "已关闭开机自启")
+            self._refresh_tray()
+            return actual
+        except Exception:
+            self.status_var.set("开机自启设置失败，请稍后重试")
+            return current
+
+    def export_diagnostics(self) -> None:
+        self.status_var.set("正在导出控件树诊断日志…")
+
+        def work():
+            try:
+                path = self.reader.export_diagnostics()
+                note = f"诊断日志已导出：\n{path}"
+            except Exception as error:
+                note = f"导出诊断日志失败：{error}"
+            self.root.after(0, lambda: self._on_diagnostics_exported(note))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_diagnostics_exported(self, note: str) -> None:
+        self.status_var.set(note.replace("\n", " "))
+        self._popup(note)
+
+    def build_tray_menu(self):
+        import pystray
+
+        return pystray.Menu(
+            pystray.MenuItem("设置…", lambda icon, item: self.root.after(0, self.open_settings)),
+            pystray.MenuItem(
+                "暂停伴读",
+                lambda icon, item: self.root.after(0, self.toggle_pause),
+                checked=lambda item: self.state.get().paused,
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "伴读模式",
+                pystray.Menu(
+                    pystray.MenuItem(
+                        "右侧伴读栏",
+                        lambda icon, item: self.root.after(0, lambda: self.set_display_mode("sidebar")),
+                        radio=True,
+                        checked=lambda item: self.state.get().display_mode == "sidebar",
+                    ),
+                    pystray.MenuItem(
+                        "鼠标悬停浮窗",
+                        lambda icon, item: self.root.after(0, lambda: self.set_display_mode("hover")),
+                        radio=True,
+                        checked=lambda item: self.state.get().display_mode == "hover",
+                    ),
+                ),
+            ),
+            pystray.MenuItem(
+                "翻译范围",
+                pystray.Menu(
+                    pystray.MenuItem(
+                        "仅翻译对方",
+                        lambda icon, item: self.root.after(0, lambda: self.set_read_scope("incoming_only")),
+                        radio=True,
+                        checked=lambda item: self.state.get().read_scope == "incoming_only",
+                    ),
+                    pystray.MenuItem(
+                        "双向翻译",
+                        lambda icon, item: self.root.after(0, lambda: self.set_read_scope("both")),
+                        radio=True,
+                        checked=lambda item: self.state.get().read_scope == "both",
+                    ),
+                ),
+            ),
+            pystray.MenuItem(
+                "中译英语气",
+                pystray.Menu(
+                    pystray.MenuItem(
+                        TONE_LABELS["california"],
+                        lambda icon, item: self.root.after(0, lambda: self._apply_tone("california")),
+                        radio=True,
+                        checked=lambda item: self.state.get().tone == "california",
+                    ),
+                    pystray.MenuItem(
+                        TONE_LABELS["business"],
+                        lambda icon, item: self.root.after(0, lambda: self._apply_tone("business")),
+                        radio=True,
+                        checked=lambda item: self.state.get().tone == "business",
+                    ),
+                    pystray.MenuItem(
+                        TONE_LABELS["support"],
+                        lambda icon, item: self.root.after(0, lambda: self._apply_tone("support")),
+                        radio=True,
+                        checked=lambda item: self.state.get().tone == "support",
+                    ),
+                ),
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "开机自动启动",
+                lambda icon, item: self.root.after(0, self.toggle_autostart),
+                checked=lambda item: is_autostart_enabled() if IS_WINDOWS else self.state.get().launch_at_login,
+            ),
+            pystray.MenuItem(
+                "导出控件树诊断日志",
+                lambda icon, item: self.root.after(0, self.export_diagnostics),
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("退出 礼貌兔兔", lambda icon, item: self.root.after(0, self.quit)),
+        )
 
     def start_tray(self) -> bool:
         try:
@@ -248,10 +445,7 @@ class RabbitApp:
             image = _tray_image()
         except ImportError:
             return False
-        menu = pystray.Menu(
-            pystray.MenuItem("设置…", lambda icon, item: self.root.after(0, self.open_settings)),
-            pystray.MenuItem("退出 礼貌兔兔", lambda icon, item: self.root.after(0, self.quit)),
-        )
+        menu = self.build_tray_menu()
         self.icon = pystray.Icon("polite-rabbit", image, "礼貌兔兔", menu)
         threading.Thread(target=self.icon.run, daemon=True).start()
         return True
@@ -264,14 +458,23 @@ class RabbitApp:
         config = self.state.get()
         window = tk.Toplevel(self.root)
         window.title("礼貌兔兔设置")
-        window.geometry("560x760")
-        window.minsize(480, 640)
+        window.geometry("600x820")
+        window.minsize(500, 660)
         _apply_window_icon(window)
         self.settings = window
         window.protocol("WM_DELETE_WINDOW", window.destroy)
 
-        frame = ttk.Frame(window, padding=16)
-        frame.pack(fill="both", expand=True)
+        outer = ttk.Frame(window)
+        outer.pack(fill="both", expand=True)
+        canvas = tk.Canvas(outer, highlightthickness=0)
+        vscroll = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        frame = ttk.Frame(canvas, padding=16)
+        frame_win = canvas.create_window((0, 0), window=frame, anchor="nw")
+        canvas.configure(yscrollcommand=vscroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        vscroll.pack(side="right", fill="y")
+        frame.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(frame_win, width=e.width))
         frame.columnconfigure(1, weight=1)
 
         ttk.Label(frame, text="Gemini API Key").grid(row=0, column=0, sticky="w")
@@ -287,45 +490,108 @@ class RabbitApp:
         model_var = tk.StringVar(value=config.model)
         ttk.Entry(frame, textvariable=model_var).grid(row=2, column=1, sticky="ew", pady=4)
 
-        ttk.Label(frame, text="输入框热键").grid(row=3, column=0, sticky="nw", pady=4)
+        ttk.Label(frame, text="伴读模式").grid(row=3, column=0, sticky="nw", pady=4)
+        mode_var = tk.StringVar(value=config.display_mode)
+        mode_box = ttk.Frame(frame)
+        mode_box.grid(row=3, column=1, sticky="w")
+        ttk.Radiobutton(
+            mode_box, text="右侧无缝吸附伴读栏（默认）", value="sidebar", variable=mode_var,
+            command=lambda: self.set_display_mode("sidebar"),
+        ).pack(side="left", padx=(0, 12))
+        ttk.Radiobutton(
+            mode_box, text="鼠标悬停气泡中文浮窗", value="hover", variable=mode_var,
+            command=lambda: self.set_display_mode("hover"),
+        ).pack(side="left")
+
+        ttk.Label(frame, text="翻译范围").grid(row=4, column=0, sticky="nw", pady=4)
+        read_scope_var = tk.StringVar(value=config.read_scope)
+        rscope_box = ttk.Frame(frame)
+        rscope_box.grid(row=4, column=1, sticky="w")
+        ttk.Radiobutton(
+            rscope_box, text="仅翻译对方", value="incoming_only", variable=read_scope_var,
+            command=lambda: self.set_read_scope("incoming_only"),
+        ).pack(side="left", padx=(0, 12))
+        ttk.Radiobutton(
+            rscope_box, text="双向翻译", value="both", variable=read_scope_var,
+            command=lambda: self.set_read_scope("both"),
+        ).pack(side="left")
+
+        ttk.Label(frame, text="输入框热键").grid(row=5, column=0, sticky="nw", pady=4)
         hotkey_var = tk.StringVar(value=config.hotkey)
         hotkey_box = ttk.Frame(frame)
-        hotkey_box.grid(row=3, column=1, sticky="w")
+        hotkey_box.grid(row=5, column=1, sticky="w")
         for value, label in (("Alt+Enter", "Alt+Enter"), ("smartTab", "Tab（仅含中文时）"), ("Alt+T", "Alt+T")):
             ttk.Radiobutton(hotkey_box, text=label, value=value, variable=hotkey_var).pack(anchor="w")
 
-        ttk.Label(frame, text="作用范围").grid(row=4, column=0, sticky="nw", pady=4)
+        ttk.Label(frame, text="作用范围").grid(row=6, column=0, sticky="nw", pady=4)
         scope_var = tk.StringVar(value=config.scope)
         scope_box = ttk.Frame(frame)
-        scope_box.grid(row=4, column=1, sticky="w")
+        scope_box.grid(row=6, column=1, sticky="w")
         ttk.Radiobutton(scope_box, text="仅 WhatsApp", value="whatsapp", variable=scope_var).pack(anchor="w")
         ttk.Radiobutton(scope_box, text="全局", value="global", variable=scope_var).pack(anchor="w")
 
-        ttk.Label(frame, text="中译英语气").grid(row=5, column=0, sticky="nw", pady=4)
+        ttk.Label(frame, text="中译英语气").grid(row=7, column=0, sticky="nw", pady=4)
         tone_var = tk.StringVar(value=config.tone if config.tone in TONE_LABELS else "california")
         tone_box = ttk.Frame(frame)
-        tone_box.grid(row=5, column=1, sticky="w")
-        zh_box = tk.Text(frame, height=6, wrap="word")
+        tone_box.grid(row=7, column=1, sticky="w")
+        zh_box = tk.Text(frame, height=5, wrap="word")
 
         for tone in ("california", "business", "support", "custom"):
-            ttk.Radiobutton(tone_box, text=TONE_LABELS[tone], value=tone, variable=tone_var,
-                            command=lambda tone=tone: self._use_settings_tone(tone, key_var, model_var, tone_var, zh_box)).pack(anchor="w")
+            ttk.Radiobutton(
+                tone_box, text=TONE_LABELS[tone], value=tone, variable=tone_var,
+                command=lambda tone=tone: self._use_settings_tone(tone, key_var, model_var, tone_var, zh_box),
+            ).pack(anchor="w")
 
-        ttk.Label(frame, text="英文 → 中文").grid(row=6, column=0, sticky="nw", pady=4)
-        en_box = tk.Text(frame, height=5, wrap="word")
+        ttk.Label(frame, text="英文 → 中文").grid(row=8, column=0, sticky="nw", pady=4)
+        en_box = tk.Text(frame, height=4, wrap="word")
         en_box.insert("1.0", config.prompt_en_to_zh)
-        en_box.grid(row=6, column=1, sticky="ew", pady=4)
+        en_box.grid(row=8, column=1, sticky="ew", pady=4)
 
-        ttk.Label(frame, text="中文 → 英文").grid(row=7, column=0, sticky="nw", pady=4)
+        ttk.Label(frame, text="中文 → 英文").grid(row=9, column=0, sticky="nw", pady=4)
         zh_box.insert("1.0", config.prompt_zh_to_en)
-        zh_box.grid(row=7, column=1, sticky="ew", pady=4)
+        zh_box.grid(row=9, column=1, sticky="ew", pady=4)
 
-        ttk.Button(frame, text="保存", command=lambda: self._save(key_var, model_var, hotkey_var, scope_var, tone_var, en_box, zh_box)).grid(
-            row=8, column=1, sticky="w", pady=8
+        ttk.Label(frame, text="系统与诊断").grid(row=10, column=0, sticky="nw", pady=6)
+        sys_box = ttk.Frame(frame)
+        sys_box.grid(row=10, column=1, sticky="w", pady=4)
+        autostart_var = tk.BooleanVar(
+            value=is_autostart_enabled() if IS_WINDOWS else config.launch_at_login
         )
-        ttk.Label(frame, text="划词翻译是 Alt+Q。替换只走 Ctrl+A / Ctrl+C / Ctrl+V，不会自动按回车。").grid(
-            row=9, column=0, columnspan=2, sticky="w"
-        )
+        ttk.Checkbutton(
+            sys_box,
+            text="开机自动启动",
+            variable=autostart_var,
+            command=lambda: autostart_var.set(self.toggle_autostart(autostart_var.get())),
+        ).pack(anchor="w")
+
+        cache_row = ttk.Frame(sys_box)
+        cache_row.pack(anchor="w", pady=(4, 0))
+        cache_count = self.persistent_cache.count() if self.persistent_cache else 0
+        cache_label = ttk.Label(cache_row, text=f"本机永久译文缓存：{cache_count} 条")
+        cache_label.pack(side="left")
+
+        def clear_cache():
+            if self.persistent_cache:
+                self.persistent_cache.clear()
+            self.translator.cache.clear()
+            cache_label.configure(text="本机永久译文缓存：0 条")
+            self.status_var.set("已清空本机译文缓存")
+
+        ttk.Button(cache_row, text="清空缓存", command=clear_cache).pack(side="left", padx=(8, 0))
+        ttk.Button(cache_row, text="导出控件树诊断日志", command=self.export_diagnostics).pack(side="left", padx=(8, 0))
+
+        ttk.Button(
+            frame,
+            text="保存",
+            command=lambda: self._save(
+                key_var, model_var, hotkey_var, scope_var, tone_var, en_box, zh_box,
+                display_mode=mode_var.get(), read_scope=read_scope_var.get(),
+            ),
+        ).grid(row=11, column=1, sticky="w", pady=8)
+        ttk.Label(
+            frame,
+            text="划词翻译是 Alt+Q。贴靠官方 WhatsApp 窗外只读伴读，替换只走 Ctrl+A/C/V，绝不自动回车。",
+        ).grid(row=12, column=0, columnspan=2, sticky="w")
         if self.state.boot_error:
             self.status_var.set(self.state.boot_error)
 
@@ -355,8 +621,10 @@ class RabbitApp:
             self.status_var.set(str(error))
             return
         self.status_var.set(f"已切换为{TONE_LABELS.get(tone, tone)}")
+        self._refresh_tray()
 
-    def _save(self, key_var, model_var, hotkey_var, scope_var, tone_var, en_box, zh_box):
+    def _save(self, key_var, model_var, hotkey_var, scope_var, tone_var, en_box, zh_box,
+              *, display_mode: str | None = None, read_scope: str | None = None):
         try:
             config = config_from_form(
                 self.state.get(),
@@ -368,10 +636,16 @@ class RabbitApp:
                 edited_zh=zh_box.get("1.0", "end").strip(),
                 selected_tone=tone_var.get(),
             )
+            if display_mode in DISPLAY_MODES:
+                config = replace(config, display_mode=display_mode)
+            if read_scope in READ_SCOPES:
+                config = replace(config, read_scope=read_scope)
             self.state.replace(config)
         except ValueError as error:
             self.status_var.set(str(error))
             return
+        self.companion.refresh_settings()
+        self._refresh_tray()
         self.status_var.set("已保存")
 
     def _test_key(self, key_var, model_var):
@@ -564,8 +838,11 @@ class RabbitApp:
 
     def quit(self):
         stop_speaking()
+        self.companion.stop()
         if self.hotkeys is not None:
             self.hotkeys.stop()
+        if self.persistent_cache is not None:
+            self.persistent_cache.close()
         if self.icon is not None:
             try:
                 self.icon.stop()
@@ -575,7 +852,28 @@ class RabbitApp:
         self.root.destroy()
 
 
+def run_self_check() -> int:
+    """Headless startup check used by CI to verify packaged single-file exe integrity."""
+    _enable_dpi_awareness()
+    cfg = load_config()
+    cfg.validate()
+    ico = Path(resource_path("assets/polite_rabbit.ico"))
+    png = Path(resource_path("assets/polite_rabbit_64.png"))
+    if not ico.is_file() or ico.read_bytes()[:4] != b"\x00\x00\x01\x00":
+        raise RuntimeError("rabbit ico missing or invalid")
+    if not png.is_file() or png.stat().st_size == 0:
+        raise RuntimeError("rabbit png missing")
+    cache = PersistentTranslationCache()
+    try:
+        _ = cache.count()
+    finally:
+        cache.close()
+    return 0
+
+
 def main():
+    if "--self-check" in sys.argv[1:]:
+        raise SystemExit(run_self_check())
     _enable_dpi_awareness()
     if not acquire_single_instance():
         return
@@ -587,7 +885,8 @@ def main():
             app.start_hotkeys()
         except Exception as error:
             app.state.boot_error = f"热键没有启动：{error}"
+        app.start_companion()
     tray = app.start_tray()
-    if not tray or app.state.boot_error:
+    if not tray or app.state.boot_error or not app.state.get().api_key.strip():
         app.open_settings()
     root.mainloop()

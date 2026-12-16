@@ -121,6 +121,8 @@ class NativeWindows:
 
     def snapshot(self):
         items = []
+        has_bitmap = False
+        has_dib = False
         with self.opened_clipboard():
             sequence = self.sequence()
             format_id = 0
@@ -131,6 +133,10 @@ class NativeWindows:
                     if ctypes.get_last_error():
                         raise AutomationCancelled("无法读取剪贴板格式，已取消。")
                     break
+                if format_id == 2:
+                    has_bitmap = True
+                if format_id in (8, 17):
+                    has_dib = True
                 if not is_copyable_clipboard_format(format_id):
                     items.append((format_id, None))
                     continue
@@ -147,6 +153,18 @@ class NativeWindows:
                     items.append((format_id, ctypes.string_at(pointer, size)))
                 finally:
                     self.kernel.GlobalUnlock(handle)
+            # If the clipboard only holds a GDI CF_BITMAP (2), ask Windows to synthesize
+            # a lockable CF_DIB (8) copy so screenshots survive clipboard restoration intact.
+            if has_bitmap and not has_dib:
+                dib_handle = self.user.GetClipboardData(8)
+                dib_size = self.kernel.GlobalSize(dib_handle) if dib_handle else 0
+                if dib_handle and 0 < dib_size <= MAX_CLIPBOARD_BYTES:
+                    pointer = self.kernel.GlobalLock(dib_handle)
+                    if pointer:
+                        try:
+                            items.append((8, ctypes.string_at(pointer, dib_size)))
+                        finally:
+                            self.kernel.GlobalUnlock(dib_handle)
         return sequence, collect_clipboard_snapshot(items)
 
     def restore(self, snapshot, expected_sequence):
@@ -189,11 +207,13 @@ class NativeWindows:
 
 
 class HotkeyService:
-    def __init__(self, get_config, translator, on_result, on_error, *, native=None, clipboard=None, controller=None, keyboard=None):
+    def __init__(self, get_config, translator, on_result, on_error, *,
+                 on_status=None, native=None, clipboard=None, controller=None, keyboard=None):
         self.get_config = get_config
         self.translator = translator
         self.on_result = on_result
         self.on_error = on_error
+        self.on_status = on_status
         self.native = native
         self.clipboard = clipboard
         self.controller = controller
@@ -203,6 +223,13 @@ class HotkeyService:
         self._stopped = threading.Event()
         self._physical_events = 0
         self._suppressed = set()
+
+    def _emit_status(self, state: str, message: str = "") -> None:
+        if self.on_status is not None:
+            try:
+                self.on_status(state, message)
+            except Exception:
+                pass
 
     def start(self):
         if not IS_WINDOWS:
@@ -313,8 +340,7 @@ class HotkeyService:
             sequence = self.native.sequence()
             self._guard(handle, config, revision)
             self._chord("v")  # NEVER inject Enter, even for Alt+Enter.
-            # ponytail: fixed paste grace period; app-specific paste acknowledgement
-            # would be needed for editors which consume the clipboard after 350 ms.
+            # Give the target desktop editor time to consume clipboard data before restoring.
             time.sleep(0.35)
         finally:
             if sequence is not None:
@@ -340,6 +366,8 @@ class HotkeyService:
             if not text.strip():
                 raise AutomationCancelled("没有复制到选中文字，请先选中文字再按 Alt+Q。")
             revision = self._physical_events
+            if action != "read":
+                self._emit_status("working", "正在转为美式口语…")
             result = self.translator.translate(text, config, "en-zh" if action == "read" else "zh-en")
             if action == "read":
                 self._guard(handle, config)
@@ -351,9 +379,12 @@ class HotkeyService:
             if current != text:
                 raise AutomationCancelled("输入框内容已变化，已取消自动替换。")
             self._paste(result, handle, config, revision)
+            self._emit_status("success", "已替换为美式英文 · 回车发送 / Ctrl+Z 撤回")
         except Exception as error:
             from .gemini_client import GeminiError
             message = str(error) if isinstance(error, (AutomationCancelled, GeminiError)) else "操作失败，请检查输入框、剪贴板和 API 设置。"
+            if action != "read":
+                self._emit_status("failure", message)
             self.on_error(message)
         finally:
             self._busy.release()

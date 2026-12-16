@@ -14,7 +14,12 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --name PoliteRabb
   --hidden-import pyperclip `
   --hidden-import edge_tts `
   --hidden-import aiohttp `
+  --hidden-import sqlite3 `
   --collect-all edge_tts `
   main.py
 
-Write-Host "EXE=$(Join-Path (Get-Location) 'dist\PoliteRabbit-Win.exe')"
+$exe = Join-Path (Get-Location) 'dist\PoliteRabbit-Win.exe'
+Write-Host "EXE=$exe"
+$hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLower()
+Set-Content -Path (Join-Path (Get-Location) 'dist\SHA256SUMS.txt') -Value "$hash  PoliteRabbit-Win.exe" -Encoding ascii
+Write-Host "SHA256=$hash"
