@@ -270,14 +270,15 @@ class WindowsCrossProcessUIAIntegrationTests(unittest.TestCase):
             set_autostart(False, value_name=test_name)
 
     def test_windows_credential_manager_roundtrip(self):
-        ref = f"PoliteRabbit:ci_test:{os.getpid()}"
+        target = f"PoliteRabbit/ci_test_{os.getpid()}"
         try:
-            save_secret(ref, "ci-wincred-secret-value")
-            self.assertEqual(load_secret(ref), "ci-wincred-secret-value")
-            delete_secret(ref)
-            self.assertEqual(load_secret(ref), "")
+            ref = save_secret("ci-wincred-secret-value", target=target)
+            self.assertEqual(ref, f"wincred:{target}")
+            self.assertEqual(load_secret(target), "ci-wincred-secret-value")
+            delete_secret(target)
+            self.assertEqual(load_secret(target), "")
         finally:
-            delete_secret(ref)
+            delete_secret(target)
 
 
 if __name__ == "__main__":

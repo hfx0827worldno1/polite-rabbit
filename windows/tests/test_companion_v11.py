@@ -896,7 +896,9 @@ class HighRiskCounterExampleTests(unittest.TestCase):
 
     def test_counterexample_h7_no_plaintext_key_and_safe_legacy_migration(self):
         from polite_rabbit.config import has_legacy_plaintext_key, migrate_legacy_plaintext_key
+        from polite_rabbit.secret_store import delete_secret
 
+        self.addCleanup(delete_secret)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
             # 1. Saving config leaves zero plaintext api_key in config.json
