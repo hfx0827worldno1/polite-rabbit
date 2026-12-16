@@ -47,7 +47,7 @@ class WindowsCrossProcessUIAIntegrationTests(unittest.TestCase):
     def setUp(self):
         host_script = Path(__file__).resolve().parent / "mock_whatsapp_host.py"
         self.proc = subprocess.Popen(
-            [sys.executable, str(host_script), self.HOST_TITLE, "60", "60", "880", "620"],
+            [sys.executable, str(host_script), self.HOST_TITLE, "20", "40", "620", "540"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -73,6 +73,12 @@ class WindowsCrossProcessUIAIntegrationTests(unittest.TestCase):
                 self.proc.wait(timeout=3)
             except Exception:
                 self.proc.kill()
+        for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
 
     def _send_host(self, command: str) -> str:
         self.proc.stdin.write(command + "\n")
@@ -108,122 +114,131 @@ class WindowsCrossProcessUIAIntegrationTests(unittest.TestCase):
                     return f"中文译文:{kwargs['text'][:16]}"
 
             cache1 = PersistentTranslationCache(db_path)
-            self.addCleanup(cache1.close)
-            translator = Translator(client=FakeClient(), persistent_cache=cache1)
+            cache2 = None
+            root = None
+            controller = None
+            try:
+                translator = Translator(client=FakeClient(), persistent_cache=cache1)
 
-            cfg_box = {"cfg": Config(api_key="unit-test-key", display_mode="sidebar", read_scope="incoming_only")}
-            cursor_box = {"pos": (0, 0)}
+                cfg_box = {"cfg": Config(api_key="unit-test-key", display_mode="sidebar", read_scope="incoming_only")}
+                cursor_box = {"pos": (0, 0)}
 
-            root = tk.Tk()
-            root.withdraw()
-            self.addCleanup(root.destroy)
+                root = tk.Tk()
+                root.withdraw()
 
-            # Wrap reader so foreground check always sees host_hwnd even on headless CI desktop
-            class ForegroundAwareReader(WhatsAppUIAReader):
-                def foreground_hwnd(self_inner):
-                    return self.host_hwnd
+                # Wrap reader so foreground check always sees host_hwnd even on headless CI desktop
+                class ForegroundAwareReader(WhatsAppUIAReader):
+                    def foreground_hwnd(self_inner):
+                        return self.host_hwnd
 
-            live_reader = ForegroundAwareReader(backend=backend, host_title_override=self.HOST_TITLE)
-            controller = CompanionController(
-                root,
-                get_config=lambda: cfg_box["cfg"],
-                update_config=lambda c: cfg_box.__setitem__("cfg", c),
-                translator=translator,
-                open_settings=lambda: None,
-                on_copy=lambda _t: None,
-                on_speak=lambda _t: None,
-                reader=live_reader,
-                cursor_provider=lambda: cursor_box["pos"],
-            )
-            self.addCleanup(controller.stop)
+                live_reader = ForegroundAwareReader(backend=backend, host_title_override=self.HOST_TITLE)
+                controller = CompanionController(
+                    root,
+                    get_config=lambda: cfg_box["cfg"],
+                    update_config=lambda c: cfg_box.__setitem__("cfg", c),
+                    translator=translator,
+                    open_settings=lambda: None,
+                    on_copy=lambda _t: None,
+                    on_speak=lambda _t: None,
+                    reader=live_reader,
+                    cursor_provider=lambda: cursor_box["pos"],
+                )
 
-            # First tick: sidebar docks flush to right of host window & capsule sits above EDIT composer
-            snap1 = controller.tick_once()
-            root.update()
-            self.assertIsNotNone(snap1)
-            self.assertTrue(controller.sidebar.visible)
-            self.assertEqual(controller.sidebar.dock_side, "right")
-            self.assertEqual(controller.sidebar.last_rect.left, snap1.window_rect.right + 2)
-
-            # Verify non-activating extended Win32 styles
-            sb_style = _get_exstyle(controller.sidebar.hwnd)
-            self.assertEqual(sb_style & _WS_EX_NOACTIVATE, _WS_EX_NOACTIVATE)
-            self.assertEqual(sb_style & _WS_EX_TOOLWINDOW, _WS_EX_TOOLWINDOW)
-
-            # Verify status capsule is placed above composer and is click-through
-            self.assertTrue(controller.capsule.visible)
-            self.assertLessEqual(controller.capsule.last_rect.bottom, snap1.composer_rect.top)
-            cap_style = _get_exstyle(controller.capsule.hwnd)
-            self.assertEqual(cap_style & _WS_EX_TRANSPARENT, _WS_EX_TRANSPARENT)
-
-            # Wait for background translation of the 2 incoming English bubbles (URL + Photo + outgoing filtered)
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
+                # First tick: sidebar docks flush to right of host window & capsule sits above EDIT composer
+                snap1 = controller.tick_once()
                 root.update()
-                if controller.cards and all(c.translation for c in controller.cards):
-                    break
-                time.sleep(0.05)
-            self.assertEqual(len(controller.cards), 2, f"cards={controller.cards}")
-            self.assertTrue(all(c.translation and c.translation.startswith("中文译文:") for c in controller.cards))
-            self.assertEqual(len(api_calls), 2)
+                self.assertIsNotNone(snap1)
+                self.assertTrue(controller.sidebar.visible)
+                self.assertEqual(controller.sidebar.dock_side, "right")
+                self.assertEqual(controller.sidebar.last_rect.left, snap1.window_rect.right + 2)
 
-            # 3. Move host window -> sidebar follows to new right coordinate
-            self.assertEqual(self._send_host("MOVE 140 90 860 600"), "MOVED")
-            snap2 = controller.tick_once()
-            root.update()
-            self.assertGreater(snap2.window_rect.left, snap1.window_rect.left)
-            self.assertEqual(controller.sidebar.last_rect.left, snap2.window_rect.right + 2)
+                # Verify non-activating extended Win32 styles
+                sb_style = _get_exstyle(controller.sidebar.hwnd)
+                self.assertEqual(sb_style & _WS_EX_NOACTIVATE, _WS_EX_NOACTIVATE)
+                self.assertEqual(sb_style & _WS_EX_TOOLWINDOW, _WS_EX_TOOLWINDOW)
 
-            # 4. Push host window against right screen edge -> anti-overflow inside_right protection triggers
-            work = monitor_work_area_for_rect(snap2.window_rect)
-            edge_x = max(work.left, work.right - 860)
-            self.assertEqual(self._send_host(f"MOVE {edge_x} 80 860 600"), "MOVED")
-            controller.tick_once()
-            root.update()
-            self.assertEqual(controller.sidebar.dock_side, "inside_right")
-            self.assertLessEqual(controller.sidebar.last_rect.right, work.right)
-            self.assertGreaterEqual(controller.sidebar.last_rect.left, work.left)
+                # Verify status capsule is placed above composer and is click-through
+                self.assertTrue(controller.capsule.visible)
+                self.assertLessEqual(controller.capsule.last_rect.bottom, snap1.composer_rect.top)
+                cap_style = _get_exstyle(controller.capsule.hwnd)
+                self.assertEqual(cap_style & _WS_EX_TRANSPARENT, _WS_EX_TRANSPARENT)
 
-            # 5. Switch to hover mode -> 150ms hover over first bubble shows floating Chinese card without overlapping
-            controller.set_display_mode("hover")
-            controller.tick_once()
-            root.update()
-            self.assertFalse(controller.sidebar.visible)
-            target_hit = controller.hits[0]
-            cursor_box["pos"] = (int(target_hit.rect.mid_x), int(target_hit.rect.mid_y))
-            controller.mouse_tick()
-            time.sleep(0.18)
-            controller.mouse_tick()
-            root.update()
-            self.assertTrue(controller.hover.visible)
-            self.assertEqual(controller.hover.last_rect.intersection_area(target_hit.rect), 0)
-            self.assertLessEqual(controller.hover.last_rect.right, work.right)
+                # Wait for background translation of the 2 incoming English bubbles (URL + Photo + outgoing filtered)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    root.update()
+                    if controller.cards and all(c.translation for c in controller.cards):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(len(controller.cards), 2, f"cards={controller.cards}")
+                self.assertTrue(all(c.translation and c.translation.startswith("中文译文:") for c in controller.cards))
+                self.assertEqual(len(api_calls), 2)
 
-            # Move cursor away -> hover card disappears after 120ms
-            cursor_box["pos"] = (0, 0)
-            controller.mouse_tick()
-            time.sleep(0.16)
-            controller.mouse_tick()
-            root.update()
-            self.assertFalse(controller.hover.visible)
+                # 3. Move host window -> sidebar follows to new right coordinate
+                self.assertEqual(self._send_host("MOVE 60 60 620 540"), "MOVED")
+                snap2 = controller.tick_once()
+                root.update()
+                self.assertGreater(snap2.window_rect.left, snap1.window_rect.left)
+                self.assertEqual(controller.sidebar.dock_side, "right")
+                self.assertEqual(controller.sidebar.last_rect.left, snap2.window_rect.right + 2)
 
-            # 6. Persistent SQLite cache survives fresh instance without extra API calls
-            cache2 = PersistentTranslationCache(db_path)
-            self.addCleanup(cache2.close)
-            translator2 = Translator(client=FakeClient(), persistent_cache=cache2)
-            for card in controller.cards:
-                re_val = translator2.translate(card.source, cfg_box["cfg"], "en-zh")
-                self.assertEqual(re_val, card.translation)
-            self.assertEqual(len(api_calls), 2)
+                # 4. Push host window against right screen edge -> anti-overflow inside_right protection triggers
+                work = monitor_work_area_for_rect(snap2.window_rect)
+                edge_x = max(work.left, work.right - 620)
+                self.assertEqual(self._send_host(f"MOVE {edge_x} 60 620 540"), "MOVED")
+                controller.tick_once()
+                root.update()
+                self.assertEqual(controller.sidebar.dock_side, "inside_right")
+                self.assertLessEqual(controller.sidebar.last_rect.right, work.right)
+                self.assertGreaterEqual(controller.sidebar.last_rect.left, work.left)
 
-            # 7. Diagnostics export on real Windows produces redacted, key-free report
-            diag_path = reader.export_diagnostics(Path(tmp) / "live_diag.txt")
-            diag_text = diag_path.read_text(encoding="utf-8")
-            self.assertIn(f"window_hwnd=0x{self.host_hwnd:X}", diag_text)
-            self.assertIn("bubbles_found=", diag_text)
-            self.assertIn("skeleton=", diag_text)
-            self.assertNotIn("griddle sample", diag_text)
-            self.assertNotIn("unit-test-key", diag_text)
+                # 5. Switch to hover mode -> 150ms hover over first bubble shows floating Chinese card without overlapping
+                controller.set_display_mode("hover")
+                controller.tick_once()
+                root.update()
+                self.assertFalse(controller.sidebar.visible)
+                target_hit = controller.hits[0]
+                cursor_box["pos"] = (int(target_hit.rect.mid_x), int(target_hit.rect.mid_y))
+                controller.mouse_tick()
+                time.sleep(0.18)
+                controller.mouse_tick()
+                root.update()
+                self.assertTrue(controller.hover.visible)
+                self.assertEqual(controller.hover.last_rect.intersection_area(target_hit.rect), 0)
+                self.assertLessEqual(controller.hover.last_rect.right, work.right)
+
+                # Move cursor away -> hover card disappears after 120ms
+                cursor_box["pos"] = (0, 0)
+                controller.mouse_tick()
+                time.sleep(0.16)
+                controller.mouse_tick()
+                root.update()
+                self.assertFalse(controller.hover.visible)
+
+                # 6. Persistent SQLite cache survives fresh instance without extra API calls
+                cache2 = PersistentTranslationCache(db_path)
+                translator2 = Translator(client=FakeClient(), persistent_cache=cache2)
+                for card in controller.cards:
+                    re_val = translator2.translate(card.source, cfg_box["cfg"], "en-zh")
+                    self.assertEqual(re_val, card.translation)
+                self.assertEqual(len(api_calls), 2)
+
+                # 7. Diagnostics export on real Windows produces redacted, key-free report
+                diag_path = reader.export_diagnostics(Path(tmp) / "live_diag.txt")
+                diag_text = diag_path.read_text(encoding="utf-8")
+                self.assertIn(f"window_hwnd=0x{self.host_hwnd:X}", diag_text)
+                self.assertIn("bubbles_found=", diag_text)
+                self.assertIn("skeleton=", diag_text)
+                self.assertNotIn("griddle sample", diag_text)
+                self.assertNotIn("unit-test-key", diag_text)
+            finally:
+                if controller is not None:
+                    controller.stop()
+                if root is not None:
+                    root.destroy()
+                if cache2 is not None:
+                    cache2.close()
+                cache1.close()
 
     def test_windows_autostart_registry_roundtrip(self):
         test_name = f"PoliteRabbitCITest_{os.getpid()}"

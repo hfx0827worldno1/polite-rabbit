@@ -117,49 +117,49 @@ def main() -> None:
     if not hwnd:
         raise RuntimeError(f"CreateWindowExW failed: {ctypes.get_last_error()}")
 
-    # Left chat sidebar dummy item (should be excluded by right chat region heuristics)
+    # Left chat sidebar dummy item (narrower so 620px window fits comfortably on 1024x768 CI desktop)
     user32.CreateWindowExW(
-        0, "STATIC", "Chats Sidebar", WS_CHILD | WS_VISIBLE,
-        16, 20, 200, 32, hwnd, None, hinstance, None,
+        0, "STATIC", "Chats", WS_CHILD | WS_VISIBLE,
+        12, 20, 120, 28, hwnd, None, hinstance, None,
     )
     # Chat header
     user32.CreateWindowExW(
         0, "STATIC", "Alex Creator", WS_CHILD | WS_VISIBLE,
-        300, 14, 300, 28, hwnd, None, hinstance, None,
+        170, 14, 260, 26, hwnd, None, hinstance, None,
     )
-    # Incoming bubbles on the left side of the chat pane (x=310..560)
+    # Incoming bubbles on the left side of the chat pane (mid_x ~ 290 < chat_mid ~ 380)
     user32.CreateWindowExW(
         0, "STATIC", "Hey! Can you ship the griddle sample by Thursday? 10:24 AM",
         WS_CHILD | WS_VISIBLE | WS_BORDER,
-        310, 72, 270, 44, hwnd, None, hinstance, None,
+        170, 64, 240, 42, hwnd, None, hinstance, None,
     )
     user32.CreateWindowExW(
         0, "STATIC", "Also do you have the TikTok Shop link?",
         WS_CHILD | WS_VISIBLE | WS_BORDER,
-        310, 132, 260, 40, hwnd, None, hinstance, None,
+        170, 120, 230, 38, hwnd, None, hinstance, None,
     )
-    # Outgoing bubble on the right side of the chat pane (x=590..840)
+    # Outgoing bubble on the right side of the chat pane (mid_x ~ 490 > chat_mid ~ 380)
     user32.CreateWindowExW(
         0, "STATIC", "Your message, For sure! We can ship it tomorrow., Read, 10:26 AM",
         WS_CHILD | WS_VISIBLE | WS_BORDER,
-        590, 190, 250, 44, hwnd, None, hinstance, None,
+        390, 174, 200, 42, hwnd, None, hinstance, None,
     )
     # Noise bubbles that must be filtered out
     user32.CreateWindowExW(
         0, "STATIC", "https://tiktok.com/shop/griddle",
         WS_CHILD | WS_VISIBLE,
-        310, 250, 240, 28, hwnd, None, hinstance, None,
+        170, 230, 220, 26, hwnd, None, hinstance, None,
     )
     user32.CreateWindowExW(
         0, "STATIC", "Photo, 10:27 AM",
         WS_CHILD | WS_VISIBLE,
-        310, 288, 180, 28, hwnd, None, hinstance, None,
+        170, 266, 160, 26, hwnd, None, hinstance, None,
     )
     # Bottom composer EDIT box
     user32.CreateWindowExW(
         0, "EDIT", "Type a message",
         WS_CHILD | WS_VISIBLE | WS_BORDER | ES_LEFT | ES_AUTOHSCROLL,
-        310, 490, 520, 44, hwnd, None, hinstance, None,
+        170, 420, 420, 40, hwnd, None, hinstance, None,
     )
 
     user32.ShowWindow(hwnd, SW_SHOW)
