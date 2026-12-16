@@ -413,6 +413,11 @@ def _find_heuristic_container(
     best_score = -1.0
     win_area = max(1, window_rect.width * window_rect.height)
     sb_right = sidebar_right if sidebar_right is not None else window_rect.left
+    # Require a confirmed ownership anchor: composer column alignment OR detected two-column sidebar.
+    # Never infer message ownership from an isolated full-width list with no known container,
+    # no composer, and no confirmed two-column relationship.
+    if composer_rect is None and not sidebar_indices:
+        return None, None
     for node in nodes:
         if node.is_offscreen or node.rect.width < 120 or node.rect.height < 80:
             continue
@@ -431,12 +436,10 @@ def _find_heuristic_container(
             if node.rect.top >= composer_rect.top - 10:
                 continue
         else:
-            # Without a composer, never pick a left-column list; require confirmed right-pane geometry.
-            if sidebar_indices and node.rect.left < sb_right - 16:
+            # Two-column layout without composer: must sit cleanly in the right column beyond sidebar.
+            if node.rect.left < sb_right - 16:
                 continue
-            if not sidebar_indices and node.rect.right <= window_rect.left + int(window_rect.width * 0.55):
-                continue
-            if window_rect.width >= 560 and node.rect.right <= window_rect.left + int(window_rect.width * 0.48):
+            if node.rect.mid_x < window_rect.mid_x:
                 continue
 
         direct_children = children_map.get(node.index, [])
@@ -1272,7 +1275,7 @@ class WhatsAppUIAReader:
         return backend.find_whatsapp_window(host_title_override=self.host_title_override)
 
     def composer_context(self, hwnd: int | None = None) -> tuple[bool, str]:
-        """Verify foreground + composer focus before/after UIA walk and return a chat-bound context token."""
+        """Verify foreground + composer focus + identifiable chat session before/after UIA walk."""
         fg_before = self.foreground_hwnd()
         if hwnd is not None and fg_before is not None and fg_before != hwnd:
             return False, ""
@@ -1286,9 +1289,13 @@ class WhatsAppUIAReader:
             return False, ""
         if not snap.composer_focused or snap.composer_rect is None:
             return False, ""
+        title_id = (snap.chat_title or "").strip()
+        anchors = "|".join(b.text.strip()[:40] for b in snap.bubbles[-3:] if b.text and b.text.strip())
+        # Never treat identical composer coordinates alone as proof of the same chat session.
+        if not title_id and not anchors:
+            return False, ""
         rect = snap.composer_rect
-        anchors = "|".join(b.text[:40] for b in snap.bubbles[-3:])
-        token = f"{snap.hwnd}|{snap.chat_title}|{rect.left},{rect.top},{rect.right},{rect.bottom}|{anchors}"
+        token = f"{snap.hwnd}|t:{title_id}|a:{anchors}|r:{rect.left},{rect.top},{rect.right},{rect.bottom}"
         return True, token
 
     def is_composer_focused(self, hwnd: int | None = None) -> bool:

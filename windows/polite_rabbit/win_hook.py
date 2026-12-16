@@ -329,6 +329,34 @@ class NativeWindows:
                 if handle:
                     self.kernel.GlobalFree(handle)
 
+    def write_text_if_sequence(self, value: str, expected_sequence: int) -> int:
+        """Atomically verify clipboard sequence and write UTF-16 text inside one OpenClipboard lock."""
+        encoded = (value + "\x00").encode("utf-16-le")
+        handle = self.kernel.GlobalAlloc(2, len(encoded))  # GMEM_MOVEABLE
+        if not handle:
+            raise AutomationCancelled("剪贴板写入内存不足。")
+        pointer = self.kernel.GlobalLock(handle)
+        if not pointer:
+            self.kernel.GlobalFree(handle)
+            raise AutomationCancelled("剪贴板写入失败。")
+        try:
+            ctypes.memmove(pointer, encoded, len(encoded))
+        finally:
+            self.kernel.GlobalUnlock(handle)
+        try:
+            with self.opened_clipboard():
+                if self.sequence() != expected_sequence:
+                    raise AutomationCancelled("粘贴前剪贴板已被其他程序更新，已取消粘贴。")
+                if not self.user.EmptyClipboard():
+                    raise AutomationCancelled("无法更新临时剪贴板，请重试。")
+                if not self.user.SetClipboardData(13, handle):  # CF_UNICODETEXT
+                    raise AutomationCancelled("剪贴板写入失败，请重试。")
+                handle = None  # OS now owns the handle.
+                return self.sequence()
+        finally:
+            if handle:
+                self.kernel.GlobalFree(handle)
+
 
 def _coerce_backup(raw) -> ClipboardBackup:
     if isinstance(raw, ClipboardBackup):
@@ -462,11 +490,13 @@ class HotkeyService:
         if require_composer and config.scope == "whatsapp" and self.composer_checker is not None:
             res = self.composer_checker(handle)
             if isinstance(res, tuple):
-                ok, ctx = bool(res[0]), str(res[1])
+                ok, ctx = bool(res[0]), str(res[1]).strip()
+                if not ok or not ctx:
+                    raise AutomationCancelled("无法确认当前 WhatsApp 聊天会话身份或输入框焦点，已取消自动替换。")
             else:
                 ok, ctx = bool(res), ""
-            if not ok:
-                raise AutomationCancelled("当前焦点不在 WhatsApp 消息输入框，已取消自动替换。")
+                if not ok:
+                    raise AutomationCancelled("当前焦点不在 WhatsApp 消息输入框，已取消自动替换。")
             if expected_context is not None and ctx != expected_context:
                 raise AutomationCancelled("当前聊天会话或输入框已切换，已取消自动替换。")
             # Re-verify foreground & physical input AFTER UIA read to close the final-check focus race.
@@ -584,10 +614,22 @@ class HotkeyService:
         if not backup.complete:
             raise AutomationCancelled("剪贴板包含大图或暂无法完整备份的内容，已取消粘贴以防丢失原内容。")
         restore_arg = backup if isinstance(raw_snap, ClipboardBackup) else backup.items
+        backup_sequence = backup.sequence
         sequence = None
         try:
-            self.clipboard.copy(value)
-            sequence = self.native.sequence()
+            if hasattr(self.native, "write_text_if_sequence"):
+                sequence = self.native.write_text_if_sequence(value, backup_sequence)
+            elif hasattr(self.native, "opened_clipboard"):
+                with self.native.opened_clipboard():
+                    if self.native.sequence() != backup_sequence:
+                        raise AutomationCancelled("粘贴前剪贴板已被其他程序更新，已取消粘贴。")
+                    self.clipboard.copy(value)
+                    sequence = self.native.sequence()
+            else:
+                if self.native.sequence() != backup_sequence:
+                    raise AutomationCancelled("粘贴前剪贴板已被其他程序更新，已取消粘贴。")
+                self.clipboard.copy(value)
+                sequence = self.native.sequence()
             self._guard(
                 handle, config, revision,
                 require_composer=require_composer, expected_context=expected_context,

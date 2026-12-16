@@ -312,34 +312,30 @@ def save_config(config: Config, path: Path | None = None) -> None:
     cleaned_key = config.api_key.strip()
 
     new_target: str | None = None
-    if cleaned_key:
-        reused = False
-        if old_ref and old_target:
-            try:
-                if load_secret(old_target) == cleaned_key:
-                    cred_ref = old_ref
-                    reused = True
-            except OSError:
-                reused = False
-        if not reused:
-            new_target = f"{base_target}:{uuid.uuid4().hex[:12]}"
-            cred_ref = save_secret(cleaned_key, target=new_target)
-            if load_secret(new_target) != cleaned_key:
-                try:
-                    delete_secret(new_target)
-                except OSError:
-                    pass
-                raise OSError("凭据写入回读校验失败，已保留原配置。")
-    else:
-        cred_ref = ""
-
-    raw = asdict(config)
-    # Security hard line: NEVER write plaintext API key into config.json.
-    raw.pop("api_key", None)
-    raw["api_key_ref"] = cred_ref
-
     temporary: str | None = None
     try:
+        if cleaned_key:
+            reused = False
+            if old_ref and old_target:
+                try:
+                    if load_secret(old_target) == cleaned_key:
+                        cred_ref = old_ref
+                        reused = True
+                except OSError:
+                    reused = False
+            if not reused:
+                new_target = f"{base_target}:{uuid.uuid4().hex[:12]}"
+                cred_ref = save_secret(cleaned_key, target=new_target)
+                if load_secret(new_target) != cleaned_key:
+                    raise OSError("凭据写入回读校验失败，已保留原配置。")
+        else:
+            cred_ref = ""
+
+        raw = asdict(config)
+        # Security hard line: NEVER write plaintext API key into config.json.
+        raw.pop("api_key", None)
+        raw["api_key_ref"] = cred_ref
+
         location.parent.mkdir(parents=True, exist_ok=True)
         # Replace atomically: an interrupted write must not truncate the old config or lose old credentials.
         descriptor, temporary = tempfile.mkstemp(prefix=".config-", dir=location.parent)

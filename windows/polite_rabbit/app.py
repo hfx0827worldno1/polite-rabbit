@@ -433,13 +433,13 @@ class RabbitApp:
                     else:
                         set_autostart(False)
                     restored = read_autostart_command()
-                    if bool(prev_cmd) != bool(restored):
-                        self.status_var.set("开机自启保存失败且注册表回滚校验未一致，请重试")
-                        return current
+                    if restored.strip() != prev_cmd.strip():
+                        self.status_var.set("开机自启保存失败且注册表回滚校验不一致，请手动核查启动项")
+                        return is_autostart_enabled()
                 except Exception:
                     self.status_var.set("开机自启保存失败，注册表回滚异常，请稍后重试")
-                    return current
-            self.status_var.set("开机自启设置失败，请稍后重试")
+                    return is_autostart_enabled()
+            self.status_var.set("开机自启设置失败，已恢复原启动项")
             return current
 
     def export_diagnostics(self) -> None:

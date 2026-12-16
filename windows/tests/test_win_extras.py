@@ -30,6 +30,26 @@ from polite_rabbit.win_hook import (
     collect_clipboard_snapshot,
 )
 
+_CRED_ENV_PATCH = None
+_CRED_SNAPSHOT = None
+
+
+def setUpModule():
+    global _CRED_ENV_PATCH, _CRED_SNAPSHOT
+    _CRED_SNAPSHOT = snapshot_memory_store()
+    _CRED_ENV_PATCH = patch.dict(os.environ, {"POLITE_RABBIT_USE_MEMORY_CRED": "1"})
+    _CRED_ENV_PATCH.start()
+
+
+def tearDownModule():
+    global _CRED_ENV_PATCH, _CRED_SNAPSHOT
+    if _CRED_ENV_PATCH is not None:
+        _CRED_ENV_PATCH.stop()
+        _CRED_ENV_PATCH = None
+    if _CRED_SNAPSHOT is not None:
+        restore_memory_store(_CRED_SNAPSHOT)
+        _CRED_SNAPSHOT = None
+
 
 class _Keys:
     class Key:

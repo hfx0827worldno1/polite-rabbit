@@ -939,8 +939,8 @@ class HighRiskCounterExampleTests(unittest.TestCase):
     def test_counterexample_h7_no_plaintext_key_and_safe_legacy_migration(self):
         from polite_rabbit.config import has_legacy_plaintext_key, migrate_legacy_plaintext_key
 
-        # Pre-seed default sentinel to prove running this test never touches or deletes real default credentials.
-        save_secret("sentinel-default-prod-key", target=DEFAULT_CREDENTIAL_TARGET)
+        # Record default target before test without ever writing to DEFAULT_CREDENTIAL_TARGET.
+        default_before = load_secret(DEFAULT_CREDENTIAL_TARGET)
         before_targets = set(list_memory_targets())
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -974,8 +974,8 @@ class HighRiskCounterExampleTests(unittest.TestCase):
                     migrate_legacy_plaintext_key(fail_path)
             self.assertIn("keep-me-safe", fail_path.read_text(encoding="utf-8"))
 
-        # Verify default credential sentinel is untouched and 0 test credential entries remain.
-        self.assertEqual(load_secret(DEFAULT_CREDENTIAL_TARGET), "sentinel-default-prod-key")
+        # Verify default credential is untouched and 0 test credential entries remain.
+        self.assertEqual(load_secret(DEFAULT_CREDENTIAL_TARGET), default_before)
         self.assertEqual(set(list_memory_targets()), before_targets)
 
     def test_medium_and_low_regressions(self):
@@ -1788,6 +1788,379 @@ class HighRiskCounterExampleTests(unittest.TestCase):
             result = RabbitApp.toggle_autostart(fake_app, enabled=False)
         self.assertTrue(result)
         self.assertEqual(reg_state["cmd"], '"C:\\Prev\\PoliteRabbit-Win.exe"')
+
+    def test_round3_p0_zero_default_target_writes_during_config_tests(self):
+        from polite_rabbit import secret_store
+
+        default_mutations = []
+        orig_save = secret_store.save_secret
+        orig_del = secret_store.delete_secret
+
+        def tracked_save(secret, target=DEFAULT_CREDENTIAL_TARGET):
+            if target == DEFAULT_CREDENTIAL_TARGET:
+                default_mutations.append(("save", target))
+            return orig_save(secret, target=target)
+
+        def tracked_del(target=DEFAULT_CREDENTIAL_TARGET):
+            if target == DEFAULT_CREDENTIAL_TARGET:
+                default_mutations.append(("delete", target))
+            return orig_del(target)
+
+        self.assertEqual(os.environ.get("POLITE_RABBIT_USE_MEMORY_CRED"), "1")
+        with patch("polite_rabbit.config.save_secret", side_effect=tracked_save), \
+                patch("polite_rabbit.config.delete_secret", side_effect=tracked_del):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp) / "config.json"
+                save_config(Config(api_key="temp-isolated-key-1"), p)
+                save_config(Config(api_key="temp-isolated-key-2"), p)
+                save_config(Config(api_key=""), p)
+        self.assertEqual(default_mutations, [])
+
+    def test_round3_h2_single_column_full_width_unidentified_list_zero_cards_zero_translate(self):
+        # 540, 620, 800px full-width single unidentified list (no known container, no title, no composer, no two-column peer)
+        # MUST produce 0 bubbles, 0 cards, and 0 translation calls.
+        for win_w in (540, 620, 800):
+            win = WindowInfo(101, "WhatsApp", "WhatsApp.exe", "CustomHost", Rect(0, 0, win_w, 720), False)
+            nodes = [
+                UIANode(0, UIA_WINDOW, "WhatsApp", "", "CustomHost", "", win.rect, index=0, parent_index=None),
+                UIANode(1, UIA_LIST, "", "", "ListBox", "", Rect(0, 60, win_w, 700), index=1, parent_index=0),
+            ]
+            for i in range(12):
+                nodes.append(
+                    UIANode(
+                        2, UIA_LIST_ITEM,
+                        f"Preview Chat {i}: Please send invoice for order #{1000 + i}",
+                        "", "ListItem", "",
+                        Rect(10, 70 + i * 50, win_w - 10, 114 + i * 50),
+                        index=2 + i, parent_index=1,
+                    )
+                )
+            snap = extract_snapshot_from_nodes(window=win, nodes=nodes)
+            self.assertEqual(snap.bubbles, [], f"win_w={win_w} leaked {len(snap.bubbles)} bubbles")
+            cards, hits, _ = build_cards_from_snapshot(snap, read_scope="both", paused=False, previous_cards=[])
+            self.assertEqual(cards, [], f"win_w={win_w} produced {len(cards)} cards")
+            self.assertEqual(hits, [])
+
+            if win_w == 620:
+                api_calls = []
+                tr = Translator(client=type("_C", (), {"send": lambda self, **k: api_calls.append(k["text"]) or "译"})())
+                reader = type("_R", (), {
+                    "snapshot": lambda self: snap,
+                    "foreground_hwnd": lambda self: 101,
+                    "close": lambda self: None,
+                })()
+                cfg_box = {"cfg": Config(api_key="unit-test-key", read_scope="both")}
+                ctrl = self._make_controller(reader, tr, cfg_box, {"pos": (0, 0)})
+                ctrl.tick_once()
+                time.sleep(0.08)
+                ctrl.drain_ui_queue()
+                self.assertEqual(ctrl.cards, [])
+                self.assertEqual(api_calls, [])
+
+    def test_round3_h3_missing_session_identity_cancels_paste_and_valid_identity_pastes(self):
+        import contextlib
+        from polite_rabbit.win_hook import ClipboardBackup
+
+        class _Keys:
+            class Key:
+                ctrl = "ctrl"
+                right = "right"
+                tab = "tab"
+
+        win = WindowInfo(101, "WhatsApp", "WhatsApp.exe", "WinUIDesktopWin32WindowClass", Rect(0, 0, 1000, 720), False)
+
+        def _run_with_nodes(nodes_list):
+            pasted = []
+            errors = []
+
+            class _Backend:
+                def foreground_hwnd(self):
+                    return 101
+
+                def find_whatsapp_window(self, host_title_override=None):
+                    return win
+
+                def walk_window_nodes(self, _hwnd, max_nodes=1200):
+                    return nodes_list, 1.0
+
+            reader = WhatsAppUIAReader(backend=_Backend())
+
+            class _Native:
+                def __init__(self):
+                    self.seq = 1
+
+                def foreground_details(self):
+                    return 101, "WhatsApp", "WhatsApp.exe", "WinUIDesktopWin32WindowClass"
+
+                def foreground(self):
+                    return 101, "WhatsApp"
+
+                def down(self, _vk):
+                    return False
+
+                def sequence(self):
+                    return self.seq
+
+                def snapshot(self):
+                    return ClipboardBackup(self.seq, [(13, b"x")], True, True)
+
+                def restore(self, _s, _e):
+                    return True
+
+            class _Clip:
+                def __init__(self, native):
+                    self.native = native
+                    self.text = "周四发样品"
+
+                def paste(self):
+                    return self.text
+
+                def copy(self, val):
+                    self.text = val
+                    self.native.seq += 1
+
+            class _Ctrl:
+                def __init__(self, native):
+                    self.native = native
+
+                def pressed(self, _k):
+                    return contextlib.nullcontext()
+
+                def press(self, k):
+                    if k == "c":
+                        self.native.seq += 1
+                    if k == "v":
+                        pasted.append(k)
+
+                def release(self, _k):
+                    pass
+
+            n = _Native()
+            cfg = Config(api_key="unit-test-key", scope="whatsapp")
+            svc = HotkeyService(
+                lambda: cfg,
+                type("_T", (), {"translate": lambda *_a: "Shipping Thursday."})(),
+                lambda *_a: None,
+                errors.append,
+                composer_checker=reader.composer_context,
+                native=n,
+                clipboard=_Clip(n),
+                controller=_Ctrl(n),
+                keyboard=_Keys,
+            )
+            with patch("polite_rabbit.win_hook.time.sleep", lambda *_a, **_k: None):
+                svc._busy.acquire()
+                svc._run("rewrite", 101, 0, cfg)
+            return reader.composer_context(101), pasted, errors
+
+        # 1. Counter-example: no chat title AND no message bubbles (only identical composer coords & draft) -> 0 pastes
+        anonymous_nodes = [
+            UIANode(0, UIA_WINDOW, "WhatsApp", "", "WinUIDesktopWin32WindowClass", "", win.rect, index=0, parent_index=None),
+            UIANode(1, UIA_EDIT, "Type a message", "InputBarTextBox", "RichEditBox", "周四发样品", Rect(320, 640, 960, 700), has_focus=True, index=1, parent_index=0),
+        ]
+        ctx_anon, pasted_anon, errors_anon = _run_with_nodes(anonymous_nodes)
+        self.assertEqual(ctx_anon, (False, ""))
+        self.assertEqual(pasted_anon, [])
+        self.assertTrue(errors_anon)
+
+        # 2. Control A: identifiable chat title (even empty chat) -> 1 paste
+        titled_nodes = [
+            UIANode(0, UIA_WINDOW, "WhatsApp", "", "WinUIDesktopWin32WindowClass", "", win.rect, index=0, parent_index=None),
+            UIANode(1, UIA_TEXT, "Alex Creator", "TitleButton", "TextBlock", "", Rect(340, 20, 600, 56), index=1, parent_index=0),
+            UIANode(1, UIA_EDIT, "Type a message", "InputBarTextBox", "RichEditBox", "周四发样品", Rect(320, 640, 960, 700), has_focus=True, index=2, parent_index=0),
+        ]
+        ctx_titled, pasted_titled, errors_titled = _run_with_nodes(titled_nodes)
+        self.assertTrue(ctx_titled[0])
+        self.assertEqual(pasted_titled, ["v"])
+        self.assertEqual(errors_titled, [])
+
+        # 3. Control B: identifiable message bubbles without header ID -> 1 paste
+        bubble_nodes = [
+            UIANode(0, UIA_WINDOW, "WhatsApp", "", "WinUIDesktopWin32WindowClass", "", win.rect, index=0, parent_index=None),
+            UIANode(1, UIA_LIST, "", "MessagesList", "ListView", "", Rect(320, 70, 960, 620), index=1, parent_index=0),
+            UIANode(2, UIA_LIST_ITEM, "Can you ship two samples?", "BubbleListItem", "", "", Rect(340, 140, 700, 185), index=2, parent_index=1),
+            UIANode(1, UIA_EDIT, "Type a message", "InputBarTextBox", "RichEditBox", "周四发样品", Rect(320, 640, 960, 700), has_focus=True, index=3, parent_index=0),
+        ]
+        ctx_bub, pasted_bub, errors_bub = _run_with_nodes(bubble_nodes)
+        self.assertTrue(ctx_bub[0])
+        self.assertEqual(pasted_bub, ["v"])
+        self.assertEqual(errors_bub, [])
+
+    def test_round3_h4_clipboard_updated_right_after_backup_zero_overwrite_zero_restore(self):
+        import contextlib
+        from polite_rabbit.win_hook import ClipboardBackup
+
+        class _Keys:
+            class Key:
+                ctrl = "ctrl"
+                right = "right"
+                tab = "tab"
+
+        for native_mode in ("opened_clipboard", "write_text_if_sequence", "plain"):
+            pasted = []
+            restored = []
+            copy_calls = []
+
+            class _NativePostBackupRace:
+                def __init__(self, clip_ref):
+                    self.seq = 10
+                    self.clip_ref = clip_ref
+
+                def foreground_details(self):
+                    return 101, "WhatsApp", "WhatsApp.exe", "WinUIDesktopWin32WindowClass"
+
+                def foreground(self):
+                    return 101, "WhatsApp"
+
+                def down(self, _vk):
+                    return False
+
+                def sequence(self):
+                    return self.seq
+
+                def snapshot(self):
+                    snap = ClipboardBackup(self.seq, [(13, b"old-backup")], True, True)
+                    # Simulate foreign app updating clipboard IMMEDIATELY after backup completes!
+                    self.clip_ref["text"] = "FOREIGN_NEW_CLIP_AFTER_BACKUP"
+                    self.seq += 1
+                    return snap
+
+                def restore(self, _s, _e):
+                    restored.append(_e)
+                    return True
+
+            if native_mode == "opened_clipboard":
+                class _NativeLock(_NativePostBackupRace):
+                    @contextlib.contextmanager
+                    def opened_clipboard(self):
+                        yield
+                native_cls = _NativeLock
+            elif native_mode == "write_text_if_sequence":
+                class _NativeAtomic(_NativePostBackupRace):
+                    def write_text_if_sequence(self, value, expected_sequence):
+                        if self.sequence() != expected_sequence:
+                            from polite_rabbit.win_hook import AutomationCancelled
+                            raise AutomationCancelled("粘贴前剪贴板已被其他程序更新，已取消粘贴。")
+                        self.clip_ref["text"] = value
+                        self.seq += 1
+                        return self.seq
+                native_cls = _NativeAtomic
+            else:
+                native_cls = _NativePostBackupRace
+
+            clip_box = {"text": "old-backup"}
+            native = native_cls(clip_box)
+
+            class _Clip:
+                def paste(self):
+                    return clip_box["text"]
+
+                def copy(self, val):
+                    copy_calls.append(val)
+                    clip_box["text"] = val
+                    native.seq += 1
+
+            class _Ctrl:
+                def pressed(self, _k):
+                    return contextlib.nullcontext()
+
+                def press(self, k):
+                    if k == "v":
+                        pasted.append(k)
+
+                def release(self, _k):
+                    pass
+
+            cfg = Config(api_key="unit-test-key", scope="whatsapp")
+            svc = HotkeyService(
+                lambda: cfg,
+                type("_T", (), {"translate": lambda *_a: "Hello"})(),
+                lambda *_a: None,
+                lambda *_a: None,
+                composer_checker=lambda _h: (True, "101|t:Alex|a:Hi|r:0,0,1,1"),
+                native=native,
+                clipboard=_Clip(),
+                controller=_Ctrl(),
+                keyboard=_Keys,
+            )
+            from polite_rabbit.win_hook import AutomationCancelled
+
+            with patch("polite_rabbit.win_hook.time.sleep", lambda *_a, **_k: None):
+                with self.assertRaises(AutomationCancelled):
+                    svc._paste(
+                        "Translated English", 101, cfg, 0,
+                        require_composer=True,
+                        expected_context="101|t:Alex|a:Hi|r:0,0,1,1",
+                    )
+            self.assertEqual(copy_calls, [], f"mode={native_mode} overwrote foreign clipboard!")
+            self.assertEqual(clip_box["text"], "FOREIGN_NEW_CLIP_AFTER_BACKUP")
+            self.assertEqual(pasted, [])
+            self.assertEqual(restored, [], f"mode={native_mode} restored stale backup over foreign clipboard!")
+
+    def test_round3_m1_credential_write_or_readback_exception_zero_orphan_residue(self):
+        from polite_rabbit import secret_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            save_config(Config(api_key="original-key-r3"), path)
+            targets_init = set(list_memory_targets())
+
+            # Scenario A: save_secret writes the new entry and immediately raises OSError
+            orig_save = secret_store.save_secret
+
+            def write_then_fail(secret, target=DEFAULT_CREDENTIAL_TARGET):
+                orig_save(secret, target=target)
+                raise OSError("post-write crash")
+
+            with patch("polite_rabbit.config.save_secret", side_effect=write_then_fail):
+                with self.assertRaises(OSError):
+                    save_config(Config(api_key="new-key-fail-a"), path)
+            self.assertEqual(load_config(path).api_key, "original-key-r3")
+            self.assertEqual(set(list_memory_targets()), targets_init)
+
+            # Scenario B: save_secret succeeds, subsequent load_secret(new_target) raises OSError
+            orig_load = secret_store.load_secret
+            orig_target = next(iter(targets_init))
+
+            def fail_readback_on_new(target=DEFAULT_CREDENTIAL_TARGET):
+                if target != orig_target:
+                    raise OSError("readback locked")
+                return orig_load(target)
+
+            with patch("polite_rabbit.config.load_secret", side_effect=fail_readback_on_new):
+                with self.assertRaises(OSError):
+                    save_config(Config(api_key="new-key-fail-b"), path)
+            self.assertEqual(load_config(path).api_key, "original-key-r3")
+            self.assertEqual(set(list_memory_targets()), targets_init)
+
+    def test_round3_m2_autostart_rollback_detects_wrong_nonempty_command_2_of_2(self):
+        from polite_rabbit.app import RabbitApp
+
+        for prev_cmd, wrong_readback in (
+            ('"C:\\App\\PoliteRabbit-Win.exe"', '"C:\\Wrong\\OtherApp.exe"'),
+            ('"C:\\Other\\Tool.exe" --mode=prod', '"C:\\Other\\Tool.exe" --mode=wrong'),
+        ):
+            status_holder = {"msg": ""}
+            read_calls = {"n": 0}
+
+            def fake_read():
+                read_calls["n"] += 1
+                return prev_cmd if read_calls["n"] == 1 else wrong_readback
+
+            fake_app = type("_App", (), {})()
+            fake_app.state = type("_S", (), {
+                "get": lambda self: Config(launch_at_login=True),
+                "replace": lambda self, _c: (_ for _ in ()).throw(OSError("config write failed")),
+            })()
+            fake_app.status_var = type("_V", (), {"set": lambda self, v: status_holder.__setitem__("msg", v)})()
+            fake_app._refresh_tray = lambda: None
+
+            with patch("polite_rabbit.app.IS_WINDOWS", True), \
+                    patch("polite_rabbit.app.is_autostart_enabled", return_value=False), \
+                    patch("polite_rabbit.app.read_autostart_command", side_effect=fake_read), \
+                    patch("polite_rabbit.app.set_autostart", return_value=False):
+                RabbitApp.toggle_autostart(fake_app, enabled=False)
+            self.assertIn("回滚校验不一致", status_holder["msg"], f"Failed to detect mismatch: {prev_cmd} vs {wrong_readback}")
 
 
 if __name__ == "__main__":

@@ -110,9 +110,16 @@ def save_secret(secret: str, target: str = DEFAULT_CREDENTIAL_TARGET) -> str:
     if not _advapi32.CredWriteW(ctypes.byref(cred), 0):
         err = ctypes.get_last_error()
         raise OSError(f"Windows 凭据管理器写入失败（错误码 {err}）。")
-    verified = load_secret(target)
-    if verified != cleaned:
-        raise OSError("Windows 凭据管理器写入后回读校验不一致。")
+    try:
+        verified = load_secret(target)
+        if verified != cleaned:
+            raise OSError("Windows 凭据管理器写入后回读校验不一致。")
+    except BaseException:
+        try:
+            delete_secret(target)
+        except OSError:
+            pass
+        raise
     return make_credential_ref(target)
 
 
