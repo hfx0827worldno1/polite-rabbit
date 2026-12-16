@@ -278,13 +278,18 @@ def _find_heuristic_container(
             best_node = node
     if best_node is not None:
         return best_node, best_node.rect
-    # Fallback synthetic chat region (right 65% of wide windows, full width of narrow windows).
-    left_edge = window_rect.left + int(window_rect.width * 0.30) if window_rect.width >= 760 else window_rect.left + 8
+    # Fallback synthetic chat region: exclude window titlebar + chat header bar (~78px)
+    # and left conversation sidebar (~24% on split-view windows >= 560px wide).
+    left_edge = (
+        window_rect.left + int(window_rect.width * 0.24)
+        if window_rect.width >= 560
+        else window_rect.left + 8
+    )
     fallback = Rect(
         left=left_edge,
-        top=window_rect.top + 48,
+        top=window_rect.top + 78,
         right=window_rect.right - 8,
-        bottom=max(window_rect.top + 120, window_rect.bottom - 72),
+        bottom=max(window_rect.top + 150, window_rect.bottom - 72),
     )
     return None, fallback
 

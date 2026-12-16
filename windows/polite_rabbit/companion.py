@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import queue
 import sys
 import threading
 import time
@@ -711,6 +712,26 @@ class CompanionController:
         self._last_work_area: Rect | None = None
         self._rate_limited_until = 0.0
         self._generation = 0
+        self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        self._queue_job = None
+
+    def _post_ui(self, fn: Callable[[], None]) -> None:
+        """Thread-safe delivery to the Tk main thread without calling root.after() off-thread."""
+        self._ui_queue.put(fn)
+
+    def drain_ui_queue(self) -> int:
+        processed = 0
+        while True:
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            processed += 1
+            try:
+                fn()
+            except Exception:
+                pass
+        return processed
 
     def own_hwnds(self) -> frozenset[int]:
         handles = {
@@ -722,12 +743,13 @@ class CompanionController:
         if self._running:
             return
         self._running = True
+        self._schedule_queue(40)
         self._schedule_poll(50)
         self._schedule_mouse(80)
 
     def stop(self) -> None:
         self._running = False
-        for job_attr in ("_poll_job", "_mouse_job", "_capsule_reset_job"):
+        for job_attr in ("_queue_job", "_poll_job", "_mouse_job", "_capsule_reset_job"):
             job = getattr(self, job_attr, None)
             if job is not None:
                 try:
@@ -740,6 +762,18 @@ class CompanionController:
         self.hover.destroy()
         self.capsule.destroy()
         self.reader.close()
+
+    def _schedule_queue(self, delay_ms: int) -> None:
+        if not self._running:
+            return
+        self._queue_job = self.root.after(delay_ms, self._queue_step)
+
+    def _queue_step(self) -> None:
+        self._queue_job = None
+        if not self._running:
+            return
+        self.drain_ui_queue()
+        self._schedule_queue(40)
 
     def refresh_settings(self) -> None:
         config = self.get_config()
@@ -772,7 +806,7 @@ class CompanionController:
             self.update_config(replace(cfg, sidebar_width=clamped))
 
     def set_capsule_status(self, state: str, message: str = "") -> None:
-        self.root.after(0, lambda: self._apply_capsule_status(state, message))
+        self._post_ui(lambda: self._apply_capsule_status(state, message))
 
     def _apply_capsule_status(self, state: str, message: str) -> None:
         if self._capsule_reset_job is not None:
@@ -835,6 +869,7 @@ class CompanionController:
 
     def tick_once(self) -> UIASnapshot | None:
         """Run one synchronous poll cycle (also directly callable from automated integration tests)."""
+        self.drain_ui_queue()
         snap = self.reader.snapshot()
         fg = self.reader.foreground_hwnd()
         decision = decide_monitor(
@@ -923,11 +958,11 @@ class CompanionController:
         def worker(card_id: str, source: str) -> None:
             try:
                 translated = self.translator.translate(source, config, "en-zh")
-                self.root.after(0, lambda: self._on_card_translated(gen, signature, card_id, translated))
+                self._post_ui(lambda cid=card_id, val=translated: self._on_card_translated(gen, signature, cid, val))
             except GeminiError as error:
-                self.root.after(0, lambda err=error: self._on_card_failed(gen, signature, card_id, err))
+                self._post_ui(lambda cid=card_id, err=error: self._on_card_failed(gen, signature, cid, err))
             except Exception:
-                self.root.after(0, lambda: self._on_card_failed(gen, signature, card_id, None))
+                self._post_ui(lambda cid=card_id: self._on_card_failed(gen, signature, cid, None))
 
         for cid, src in jobs:
             threading.Thread(target=worker, args=(cid, src), daemon=True).start()

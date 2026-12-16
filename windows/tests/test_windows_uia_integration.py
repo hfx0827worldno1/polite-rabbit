@@ -166,6 +166,7 @@ class WindowsCrossProcessUIAIntegrationTests(unittest.TestCase):
                 # Wait for background translation of the 2 incoming English bubbles (URL + Photo + outgoing filtered)
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline:
+                    controller.drain_ui_queue()
                     root.update()
                     if controller.cards and all(c.translation for c in controller.cards):
                         break
