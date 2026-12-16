@@ -22,6 +22,7 @@ from .layout import (
     place_hover,
     place_sidebar,
 )
+from .translator import TranslationCancelled
 from .uia_reader import UIASnapshot, WhatsAppUIAReader
 
 IS_WINDOWS = sys.platform == "win32"
@@ -56,6 +57,7 @@ class TranslateCard:
     is_loading: bool
     note: str | None
     direction: MessageDirection
+    prompt_sig: str = ""
 
 
 @dataclass(frozen=True)
@@ -70,8 +72,11 @@ def build_cards_from_snapshot(
     read_scope: str,
     paused: bool,
     previous_cards: list[TranslateCard],
+    model: str = "",
+    prompt_en_to_zh: str = "",
 ) -> tuple[list[TranslateCard], list[HitTarget], str]:
     """Pure transformation from a UIA snapshot into ordered translation cards and hover hit boxes."""
+    prompt_sig = f"{model}|{prompt_en_to_zh}"
     prev_map = {card.id: card for card in previous_cards}
     container_mid = snap.container_rect.mid_x if snap.container_rect else snap.window_rect.mid_x
     seen: dict[str, int] = {}
@@ -90,6 +95,8 @@ def build_cards_from_snapshot(
         seen[base] = count
         card_id = f"{base}#{count}"
         prev = prev_map.get(card_id)
+        if prev is not None and prev.prompt_sig != prompt_sig:
+            prev = None
         cards.append(
             TranslateCard(
                 id=card_id,
@@ -99,11 +106,12 @@ def build_cards_from_snapshot(
                 is_loading=(prev is None or (prev.translation is None and prev.note is None)) and not paused,
                 note=prev.note if prev else None,
                 direction=parsed.direction,
+                prompt_sig=prompt_sig,
             )
         )
         hits.append(HitTarget(id=card_id, rect=bubble.rect))
 
-    signature = "|".join(c.id for c in cards) + f"|{snap.chat_title}|{read_scope}|{paused}"
+    signature = "|".join(c.id for c in cards) + f"|{snap.chat_title}|{read_scope}|{paused}|{prompt_sig}"
     return cards, hits, signature
 
 
@@ -554,11 +562,23 @@ class HoverCardWindow:
         )
         self._speak_btn.pack(side="right", padx=(0, 6))
 
-        self._body = tk.Label(
-            shell, text="", fg=TEXT_PRIMARY, bg=BG_CARD,
-            font=("Microsoft YaHei UI", 10), justify="left", anchor="nw", wraplength=256,
+        body_wrap = tk.Frame(shell, bg=BG_CARD)
+        body_wrap.pack(fill="both", expand=True, pady=(6, 0))
+        self._body = tk.Text(
+            body_wrap,
+            fg=TEXT_PRIMARY,
+            bg=BG_CARD,
+            font=("Microsoft YaHei UI", 10),
+            wrap="word",
+            bd=0,
+            highlightthickness=0,
+            relief="flat",
+            cursor="arrow",
+            height=3,
         )
-        self._body.pack(fill="both", expand=True, pady=(6, 0))
+        self._body_scroll = tk.Scrollbar(body_wrap, orient="vertical", command=self._body.yview)
+        self._body.configure(yscrollcommand=self._body_scroll.set, state="disabled")
+        self._body.pack(side="left", fill="both", expand=True)
 
     def _handle_copy(self) -> None:
         if not self._text:
@@ -569,9 +589,18 @@ class HoverCardWindow:
 
     def show(self, text: str, bubble_rect: Rect, work_area: Rect) -> Rect:
         self._text = text or "翻译中…"
-        self._body.configure(text=self._text)
+        self._body.configure(state="normal")
+        self._body.delete("1.0", "end")
+        self._body.insert("1.0", self._text)
+        self._body.configure(state="disabled")
         lines = min(8, max(2, int(math.ceil(max(len(self._text), 8) / 16.0))))
-        rect = place_hover(bubble_rect, 280, 56 + lines * 22, work_area)
+        desired_h = 56 + lines * 22
+        rect = place_hover(bubble_rect, 280, desired_h, work_area)
+        if rect.height < desired_h or len(self._text) > 120:
+            if not self._body_scroll.winfo_ismapped():
+                self._body_scroll.pack(side="right", fill="y")
+        elif self._body_scroll.winfo_ismapped():
+            self._body_scroll.pack_forget()
         self.last_rect = rect
         position_no_activate(self.window, rect)
         self.hwnd = apply_no_activate_style(self.window, click_through=False)
@@ -669,6 +698,7 @@ class CompanionController:
         reader: WhatsAppUIAReader | None = None,
         work_area_provider: Callable[[Rect], Rect] = monitor_work_area_for_rect,
         cursor_provider: Callable[[], tuple[int, int]] = get_cursor_screen_pos,
+        cache_status_provider: Callable[[], str] | None = None,
     ):
         self.root = root
         self.get_config = get_config
@@ -680,6 +710,7 @@ class CompanionController:
         self.reader = reader or WhatsAppUIAReader()
         self.work_area_provider = work_area_provider
         self.cursor_provider = cursor_provider
+        self.cache_status_provider = cache_status_provider
 
         self.sidebar = SidebarWindow(
             root,
@@ -700,6 +731,8 @@ class CompanionController:
         self.banner: str | None = None
         self._signature = ""
         self._running = False
+        self._active_session = False
+        self._active_hwnd: int | None = None
         self._poll_job = None
         self._mouse_job = None
         self._hover_candidate_id: str | None = None
@@ -710,8 +743,9 @@ class CompanionController:
         self._capsule_reset_job = None
         self._last_composer_rect: Rect | None = None
         self._last_work_area: Rect | None = None
-        self._rate_limited_until = 0.0
+        self._rate_limited_until: float | None = None
         self._generation = 0
+        self._cancel_event = threading.Event()
         self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._queue_job = None
 
@@ -738,6 +772,22 @@ class CompanionController:
             h for h in (self.sidebar.hwnd, self.hover.hwnd, self.capsule.hwnd) if h
         }
         return frozenset(handles)
+
+    def _is_session_still_foreground(self) -> bool:
+        if not self._active_session or self._active_hwnd is None:
+            return False
+        try:
+            fg = self.reader.foreground_hwnd()
+        except Exception:
+            return False
+        if fg is None:
+            return False
+        return fg == self._active_hwnd or (fg in self.own_hwnds())
+
+    def _cancel_pending_translations(self) -> None:
+        self._generation += 1
+        self._cancel_event.set()
+        self._cancel_event = threading.Event()
 
     def start(self) -> None:
         if self._running:
@@ -780,6 +830,11 @@ class CompanionController:
         if self._capsule_state == "idle":
             self._capsule_text = config.idle_capsule_text
         self._signature = ""
+        if config.paused:
+            self._cancel_pending_translations()
+            for card in self.cards:
+                if card.translation is None:
+                    card.is_loading = False
         if config.display_mode == "hover":
             self.sidebar.hide()
         else:
@@ -796,7 +851,11 @@ class CompanionController:
 
     def toggle_pause(self) -> None:
         cfg = self.get_config()
-        self.update_config(replace(cfg, paused=not cfg.paused))
+        new_paused = not cfg.paused
+        if new_paused:
+            self._cancel_pending_translations()
+            self.hover.hide()
+        self.update_config(replace(cfg, paused=new_paused))
         self.refresh_settings()
 
     def set_sidebar_width(self, width: int) -> None:
@@ -817,6 +876,9 @@ class CompanionController:
             self._capsule_reset_job = None
         self._capsule_state = state
         self._capsule_text = message or self.get_config().idle_capsule_text
+        if not self._is_session_still_foreground():
+            self.hide_chrome()
+            return
         if self._last_composer_rect is not None and self._last_work_area is not None:
             self.capsule.show(self._capsule_text, self._capsule_state, self._last_composer_rect, self._last_work_area)
         if state == "success":
@@ -828,14 +890,33 @@ class CompanionController:
         self._capsule_reset_job = None
         self._capsule_state = "idle"
         self._capsule_text = self.get_config().idle_capsule_text
+        if not self._is_session_still_foreground():
+            self.hide_chrome()
+            return
         if self._last_composer_rect is not None and self._last_work_area is not None and self.capsule.visible:
             self.capsule.show(self._capsule_text, "idle", self._last_composer_rect, self._last_work_area)
 
     def hide_chrome(self) -> None:
+        self._active_session = False
+        self._active_hwnd = None
+        if self._capsule_reset_job is not None:
+            try:
+                self.root.after_cancel(self._capsule_reset_job)
+            except Exception:
+                pass
+            self._capsule_reset_job = None
+        self._cancel_pending_translations()
         self.sidebar.hide()
         self.hover.hide()
         self.capsule.hide()
+        self.hits = []
         self.highlighted_id = None
+        self._hover_candidate_id = None
+        self._hover_since = 0.0
+        self._leave_since = 0.0
+        self._last_composer_rect = None
+        self._last_work_area = None
+        self._signature = ""
 
     def _schedule_poll(self, delay_ms: int) -> None:
         if not self._running:
@@ -883,6 +964,8 @@ class CompanionController:
             self.hide_chrome()
             return snap
 
+        self._active_session = True
+        self._active_hwnd = snap.hwnd
         config = self.get_config()
         work_area = self.work_area_provider(snap.window_rect)
         self._last_work_area = work_area
@@ -902,17 +985,44 @@ class CompanionController:
             self._last_composer_rect = None
             self.capsule.hide()
 
+        # Auto-recover after 60s rate-limit cooldown expires.
+        if self._rate_limited_until is not None and time.monotonic() >= self._rate_limited_until:
+            self._rate_limited_until = None
+            if self.banner == "免费额度暂时限流，稍后自动恢复":
+                self.banner = None
+            for card in self.cards:
+                if card.translation is None:
+                    card.note = None
+                    card.is_loading = not config.paused
+            self._signature = ""
+
         cards, hits, next_sig = build_cards_from_snapshot(
             snap,
             read_scope=config.read_scope,
             paused=config.paused,
             previous_cards=self.cards,
+            model=config.model,
+            prompt_en_to_zh=config.prompt_en_to_zh,
         )
         self.cards = cards
         self.hits = hits
+
+        cache_err = ""
+        if self.cache_status_provider is not None:
+            try:
+                cache_err = self.cache_status_provider() or ""
+            except Exception:
+                cache_err = ""
+        if not cache_err:
+            cache_err = getattr(self.translator, "persistent_cache_error", "") or ""
+
         if config.paused:
             self.banner = "已暂停"
         elif self.banner == "已暂停":
+            self.banner = cache_err or None
+        elif cache_err and not self.banner:
+            self.banner = cache_err
+        elif not cache_err and self.banner and self.banner.startswith("本地译文缓存"):
             self.banner = None
 
         self._repaint_sidebar()
@@ -946,19 +1056,27 @@ class CompanionController:
             self._repaint_sidebar()
             return
         now = time.monotonic()
-        if now < self._rate_limited_until:
+        if self._rate_limited_until is not None and now < self._rate_limited_until:
             self.banner = "免费额度暂时限流，稍后自动恢复"
             self._repaint_sidebar()
             return
 
-        self._generation += 1
+        self._cancel_pending_translations()
         gen = self._generation
+        batch_cancel = self._cancel_event
         jobs = [(c.id, c.source) for c in pending]
+
+        def should_cancel() -> bool:
+            return batch_cancel.is_set() or self.get_config().paused or not self._active_session
 
         def worker(card_id: str, source: str) -> None:
             try:
-                translated = self.translator.translate(source, config, "en-zh")
+                translated = self.translator.translate(
+                    source, config, "en-zh", should_cancel=should_cancel
+                )
                 self._post_ui(lambda cid=card_id, val=translated: self._on_card_translated(gen, signature, cid, val))
+            except TranslationCancelled:
+                return
             except GeminiError as error:
                 self._post_ui(lambda cid=card_id, err=error: self._on_card_failed(gen, signature, cid, err))
             except Exception:
@@ -969,6 +1087,9 @@ class CompanionController:
 
     def _on_card_translated(self, generation: int, signature: str, card_id: str, translated: str) -> None:
         if generation != self._generation or signature != self._signature:
+            return
+        if not self._is_session_still_foreground():
+            self.hide_chrome()
             return
         for card in self.cards:
             if card.id == card_id:
@@ -985,6 +1106,9 @@ class CompanionController:
     def _on_card_failed(self, generation: int, signature: str, card_id: str, error: GeminiError | None) -> None:
         if generation != self._generation or signature != self._signature:
             return
+        if not self._is_session_still_foreground():
+            self.hide_chrome()
+            return
         note = str(error) if error is not None else "这条暂时没翻译成"
         if error is not None and error.code == "rate_limited":
             self._rate_limited_until = time.monotonic() + 60.0
@@ -999,8 +1123,8 @@ class CompanionController:
         self._repaint_sidebar()
 
     def mouse_tick(self) -> None:
-        if not self.hits:
-            self.hover.hide()
+        if not self._active_session or not self.hits or not self._is_session_still_foreground():
+            self.hide_chrome()
             return
         px, py = self.cursor_provider()
         if self.hover.contains_point(px, py):
@@ -1028,6 +1152,7 @@ class CompanionController:
 
         self._leave_since = 0.0
         if self._hover_candidate_id != hit.id:
+            self.hover.hide()
             self._hover_candidate_id = hit.id
             self._hover_since = now
             return
@@ -1035,9 +1160,20 @@ class CompanionController:
             self._present_hover(hit.id)
 
     def _present_hover(self, card_id: str) -> None:
+        if not self._is_session_still_foreground():
+            self.hide_chrome()
+            return
+        config = self.get_config()
+        if config.display_mode != "hover" or config.paused:
+            self.hover.hide()
+            return
         card = next((c for c in self.cards if c.id == card_id), None)
         hit = next((h for h in self.hits if h.id == card_id), None)
         if card is None or hit is None:
+            return
+        px, py = self.cursor_provider()
+        if not (hit.rect.contains(px, py) or self.hover.contains_point(px, py)):
+            self.hover.hide()
             return
         text = card.translation or card.note or "翻译中…"
         work_area = self.work_area_provider(hit.rect)

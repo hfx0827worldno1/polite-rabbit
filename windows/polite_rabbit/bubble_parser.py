@@ -1,7 +1,7 @@
 """Bubble parsing, filtering, composer placeholder handling, and redaction.
 
 Ported 1:1 from Mac WACompanionCore (BubbleParser, MessageFilter, ComposerText,
-AnchorText, Redaction) with Windows WhatsApp desktop prefixes supported.
+AnchorText, Redaction) with conservative metadata stripping and strict redaction.
 """
 from __future__ import annotations
 
@@ -10,10 +10,17 @@ from dataclasses import dataclass
 from enum import Enum
 
 _ENGLISH_WORD_RE = re.compile(r"[A-Za-z]+")
+
+# Only strip clearly separated WhatsApp accessibility metadata suffixes; never clip
+# natural body text like "Let's meet at 10:30" or "Shipped today, from Boston".
 _METADATA_PATTERNS = (
     re.compile(r"[,，]\s*(已读|已送达|已发送|已播放|Read|Delivered|Sent|Played)\s*$", re.IGNORECASE),
     re.compile(
-        r"[,，]\s*(?:已发送给|发送给|发给|来自|由(?!于)|sent to|to(?![A-Za-z])|从|from)\s*[^,，]{1,80}?(?:收到|发来)?\s*$",
+        r"[,，]\s*(?:已发送给|发送给|发给|sent to)\s*[^,，]{1,80}?(?:收到|发来)?\s*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"[,，]\s*(?:来自|由(?!于)|从)\s*[^,，]{1,80}?(?:收到|发来)\s*$",
         re.IGNORECASE,
     ),
     re.compile(r"[,，]\s*(?:收到|发来)\s*$", re.IGNORECASE),
@@ -31,8 +38,9 @@ _METADATA_PATTERNS = (
         r"(?:\s*(?:上午|下午|晚上)?\s*\d{1,2}:\d{2}(?::\d{2})?)?\s*$",
         re.IGNORECASE,
     ),
-    # Windows UWP / WinUI3 WhatsApp often appends a trailing timestamp separated by space/newline.
-    re.compile(r"(?:\s+|\n+)(?:上午|下午|晚上)?\s*\d{1,2}:\d{2}(?:\s*[AaPp][Mm])?\s*$", re.IGNORECASE),
+    # Only strip standalone newline-separated trailing timestamp or explicit AM/PM metadata.
+    re.compile(r"\n+\s*(?:上午|下午|晚上)?\s*\d{1,2}:\d{2}(?:\s*[AaPp][Mm])?\s*$", re.IGNORECASE),
+    re.compile(r"(?<=[.?!。？！])\s+\d{1,2}:\d{2}\s*[AaPp][Mm]\s*$", re.IGNORECASE),
 )
 
 _SKIP_PREFIXES = (
@@ -58,6 +66,7 @@ _DIRECTION_PREFIXES: tuple[tuple[str, str], ...] = (
 )
 
 _COMPOSER_PLACEHOLDERS = ("撰写消息", "输入消息", "Type a message", "Message")
+_SAFE_ASCII_PUNCT = frozenset(" .,?!:;+-/_|()[]")
 
 
 class MessageDirection(str, Enum):
@@ -219,7 +228,8 @@ def make_anchor(source: str, limit: int = 42) -> str:
     return collapsed[: max(1, limit - 2)] + "…"
 
 
-def redact_skeleton(raw: str, limit: int = 160) -> str:
+def redact_skeleton(raw: str, limit: int = 120) -> str:
+    """Strictly redact letters, digits, CJK, bidi marks, and emojis/raw symbols."""
     mapped = []
     for ch in raw[:limit]:
         code = ord(ch)
@@ -231,8 +241,10 @@ def redact_skeleton(raw: str, limit: int = 160) -> str:
             mapped.append("0")
         elif 0x200E <= code <= 0x200F or 0x202A <= code <= 0x202E or 0x2066 <= code <= 0x2069:
             mapped.append("·")
-        else:
+        elif ch in _SAFE_ASCII_PUNCT:
             mapped.append(ch)
+        else:
+            mapped.append("*")
     return "".join(mapped)
 
 

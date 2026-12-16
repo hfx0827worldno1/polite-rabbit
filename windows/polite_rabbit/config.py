@@ -2,12 +2,21 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
 import tempfile
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+
+from .secret_store import (
+    DEFAULT_CREDENTIAL_TARGET,
+    delete_secret,
+    load_secret,
+    save_secret,
+    target_from_ref,
+)
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 BASE_URL = "https://generativelanguage.googleapis.com"
@@ -35,10 +44,15 @@ REQUEST_TIMEOUT = 12
 
 
 def clamp_sidebar_width(width: int | float) -> int:
-    try:
-        value = int(round(float(width)))
-    except (TypeError, ValueError):
+    if isinstance(width, bool):
         return SIDEBAR_DEFAULT_WIDTH
+    try:
+        numeric = float(width)
+    except (TypeError, ValueError, OverflowError):
+        return SIDEBAR_DEFAULT_WIDTH
+    if not math.isfinite(numeric):
+        return SIDEBAR_DEFAULT_WIDTH
+    value = int(round(numeric))
     return max(SIDEBAR_MIN_WIDTH, min(SIDEBAR_MAX_WIDTH, value))
 
 
@@ -139,6 +153,20 @@ def diagnostics_dir() -> Path:
     return data_dir() / "diagnostics"
 
 
+def credential_target_for_path(location: Path) -> str:
+    """Use default Windows credential target for standard profile; scope isolated test dirs."""
+    try:
+        default_loc = config_path().resolve()
+        actual_loc = location.resolve()
+        if actual_loc == default_loc and not os.environ.get("POLITE_RABBIT_CONFIG_DIR"):
+            return DEFAULT_CREDENTIAL_TARGET
+    except OSError:
+        pass
+    import hashlib
+    suffix = hashlib.sha256(str(location).encode("utf-8")).hexdigest()[:12]
+    return f"{DEFAULT_CREDENTIAL_TARGET}:{suffix}"
+
+
 @dataclass(frozen=True)
 class Config:
     api_key: str = field(default="", repr=False)
@@ -191,7 +219,7 @@ def load_config(path: Path | None = None) -> Config:
         if not isinstance(raw, dict):
             raise ValueError()
         str_fields = (
-            "api_key", "model", "hotkey", "scope", "prompt_en_to_zh", "prompt_zh_to_en",
+            "model", "hotkey", "scope", "prompt_en_to_zh", "prompt_zh_to_en",
             "tone", "custom_prompt_zh_to_en", "display_mode", "read_scope",
         )
         bool_fields = ("paused", "launch_at_login")
@@ -208,9 +236,26 @@ def load_config(path: Path | None = None) -> Config:
                 values[key] = raw[key]
         if "sidebar_width" in raw:
             width = raw["sidebar_width"]
-            if isinstance(width, bool) or not isinstance(width, (int, float)):
+            if isinstance(width, bool) or not isinstance(width, (int, float)) or not math.isfinite(float(width)):
                 raise ValueError()
             values["sidebar_width"] = clamp_sidebar_width(width)
+
+        # Credential loading: prefer Windows Credential Manager reference; fall back to legacy plaintext in memory.
+        api_key_ref = raw.get("api_key_ref", "")
+        if api_key_ref is not None and not isinstance(api_key_ref, str):
+            raise ValueError()
+        legacy_key = raw.get("api_key", "")
+        if legacy_key is not None and not isinstance(legacy_key, str):
+            raise ValueError()
+
+        resolved_key = ""
+        if api_key_ref:
+            target = target_from_ref(api_key_ref)
+            resolved_key = load_secret(target)
+        if not resolved_key and legacy_key:
+            resolved_key = legacy_key
+        values["api_key"] = resolved_key
+
         if "tone" not in values:
             values["tone"] = detect_tone(str(values.get("prompt_zh_to_en", PROMPT_ZH_TO_EN)))
         if values.get("tone") == "custom" and not values.get("custom_prompt_zh_to_en"):
@@ -218,14 +263,53 @@ def load_config(path: Path | None = None) -> Config:
         result = Config(**values)
         result.validate()
         return result
-    except (ValueError, TypeError, AttributeError, OSError):
+    except (ValueError, TypeError, AttributeError, OSError, OverflowError):
         raise ValueError("配置无法读取；请检查 config.json 或重新填写设置。") from None
+
+
+def has_legacy_plaintext_key(path: Path | None = None) -> bool:
+    location = Path(path) if path is not None else config_path()
+    if not location.exists():
+        return False
+    try:
+        raw = json.loads(location.read_text(encoding="utf-8"))
+        return isinstance(raw, dict) and bool(str(raw.get("api_key") or "").strip())
+    except Exception:
+        return False
+
+
+def migrate_legacy_plaintext_key(path: Path | None = None) -> bool:
+    """Safely migrate a legacy plaintext api_key to Windows Credential Manager after readback verify."""
+    location = Path(path) if path is not None else config_path()
+    if not has_legacy_plaintext_key(location):
+        return False
+    cfg = load_config(location)
+    if not cfg.api_key.strip():
+        return False
+    target = credential_target_for_path(location)
+    save_secret(cfg.api_key, target=target)
+    if load_secret(target=target) != cfg.api_key.strip():
+        raise OSError("凭据迁移回读校验失败，保留原配置未改写。")
+    save_config(cfg, location)
+    return True
 
 
 def save_config(config: Config, path: Path | None = None) -> None:
     config.validate()
-    raw = asdict(config)
     location = Path(path) if path is not None else config_path()
+    target = credential_target_for_path(location)
+    cleaned_key = config.api_key.strip()
+    if cleaned_key:
+        cred_ref = save_secret(cleaned_key, target=target)
+    else:
+        delete_secret(target=target)
+        cred_ref = ""
+
+    raw = asdict(config)
+    # Security hard line: NEVER write plaintext API key into config.json.
+    raw.pop("api_key", None)
+    raw["api_key_ref"] = cred_ref
+
     location.parent.mkdir(parents=True, exist_ok=True)
     # Replace atomically: an interrupted write must not truncate the old config.
     descriptor, temporary = tempfile.mkstemp(prefix=".config-", dir=location.parent)

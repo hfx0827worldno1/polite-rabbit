@@ -102,9 +102,10 @@ def place_sidebar(window: Rect, work_area: Rect, width: int = 320) -> SidebarPla
 
 
 def place_hover(bubble: Rect, panel_width: int, panel_height: int, work_area: Rect) -> Rect:
-    """Place hover card to the right, else above, else below the bubble without overlapping it."""
+    """Place hover card right, else above, else below, else left/compact without overlapping."""
     width = min(300, max(180, int(panel_width)), max(180, work_area.width - 16))
-    height = max(60, int(panel_height))
+    max_h = max(60, work_area.height - 8)
+    height = min(max(60, int(panel_height)), max_h)
 
     room_right = work_area.right - (bubble.right + HOVER_MARGIN)
     if room_right >= min(260, width):
@@ -115,9 +116,35 @@ def place_hover(bubble: Rect, panel_width: int, panel_height: int, work_area: Re
         return Rect.from_xywh(x, y, actual_w, height)
 
     x = min(max(work_area.left + 8, bubble.left), max(work_area.left + 8, work_area.right - width - 8))
-    above_y = bubble.top - height - 8
-    if above_y >= work_area.top + 4:
-        return Rect.from_xywh(x, above_y, width, height)
+    room_above = (bubble.top - 8) - (work_area.top + 4)
+    if room_above >= height:
+        return Rect.from_xywh(x, bubble.top - height - 8, width, height)
+
+    room_below = (work_area.bottom - 4) - (bubble.bottom + 8)
+    if room_below >= height:
+        return Rect.from_xywh(x, bubble.bottom + 8, width, height)
+
+    room_left = (bubble.left - HOVER_MARGIN) - (work_area.left + 8)
+    if room_left >= 180:
+        actual_w = min(width, room_left)
+        lx = bubble.left - HOVER_MARGIN - actual_w
+        y = int(round(bubble.mid_y - height / 2.0))
+        y = min(max(y, work_area.top + 4), max(work_area.top + 4, work_area.bottom - height - 4))
+        return Rect.from_xywh(lx, y, actual_w, height)
+
+    if room_above >= room_below and room_above >= 48:
+        actual_h = min(height, room_above)
+        return Rect.from_xywh(x, bubble.top - actual_h - 8, width, actual_h)
+    if room_below >= 48:
+        actual_h = min(height, room_below)
+        return Rect.from_xywh(x, bubble.bottom + 8, width, actual_h)
+
+    if room_right >= room_left and room_right >= 120:
+        actual_w = min(width, room_right)
+        return Rect.from_xywh(bubble.right + HOVER_MARGIN, work_area.top + 4, actual_w, height)
+    if room_left >= 120:
+        actual_w = min(width, room_left)
+        return Rect.from_xywh(bubble.left - HOVER_MARGIN - actual_w, work_area.top + 4, actual_w, height)
 
     below_y = min(bubble.bottom + 8, max(work_area.top + 4, work_area.bottom - height - 4))
     return Rect.from_xywh(x, below_y, width, height)

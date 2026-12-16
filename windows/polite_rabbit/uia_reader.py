@@ -10,12 +10,15 @@ import ctypes
 import datetime as _dt
 import os
 import platform
+import queue
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import __version__
 from .bubble_parser import meaningful_composer_text, parse_bubble, redact_summary
 from .config import diagnostics_dir
 from .layout import Rect
@@ -85,7 +88,7 @@ KNOWN_CONTAINER_IDS = frozenset({
 })
 KNOWN_BUBBLE_IDS = frozenset({
     "bubblelistitem", "messagebubble", "wamessagebubbletableviewcell",
-    "textblock", "messagebubbleitem", "chatbubble",
+    "messagebubbleitem", "chatbubble",
 })
 KNOWN_COMPOSER_IDS = frozenset({
     "inputbartextbox", "messageinput", "chatbar_composertextview",
@@ -95,9 +98,43 @@ KNOWN_HEADER_IDS = frozenset({
     "titlebutton", "conversationtitle", "navigationbar_headerviewbutton",
     "chatheader", "headertitle",
 })
+KNOWN_SIDEBAR_IDS = frozenset({
+    "chatlist", "chatslist", "conversationlist", "conversationslist",
+    "sidebar", "navigationpane", "chatlistcontainer", "leftsidebar",
+})
+KNOWN_SEARCH_IDS = frozenset({
+    "search", "searchbox", "searchinput", "chatsearchbox",
+    "filterinput", "searchtextbox", "searchbar",
+})
 COMPOSER_HINTS = ("撰写消息", "输入消息", "type a message", "write a message")
+SEARCH_HINTS = ("search", "搜索", "查找", "筛选", "filter chats")
 
 WHATSAPP_PROCESS_NAMES = frozenset({"whatsapp.exe", "applicationframehost.exe"})
+BROWSER_PROCESS_NAMES = frozenset({
+    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe",
+    "opera.exe", "vivaldi.exe", "arc.exe", "iexplore.exe",
+})
+BROWSER_TITLE_MARKERS = (
+    "google chrome", "microsoft edge", "mozilla firefox",
+    "brave", "opera", "vivaldi", "safari",
+)
+SAFE_DIAG_IDS = (
+    KNOWN_CONTAINER_IDS
+    | KNOWN_BUBBLE_IDS
+    | KNOWN_COMPOSER_IDS
+    | KNOWN_HEADER_IDS
+    | KNOWN_SIDEBAR_IDS
+    | KNOWN_SEARCH_IDS
+    | frozenset({"textblock", "scrollviewer", "listview", "listbox", "edit", "richeditbox"})
+)
+SAFE_DIAG_CLASSES = frozenset({
+    "applicationframewindow", "winuidesktopwin32windowclass",
+    "windows.ui.core.corewindow", "desktopwindowxamlsource",
+    "listview", "listviewitem", "listbox", "scrollviewer",
+    "textblock", "textbox", "richeditbox", "edit", "static",
+    "button", "tk", "tkchild", "tktoplevel", "frame", "scrollbar",
+    "winui", "customhost", "chatarea",
+})
 
 
 @dataclass(frozen=True)
@@ -172,24 +209,41 @@ def is_whatsapp_window(
     cleaned_title = (title or "").strip()
     if not cleaned_title:
         return False
+    lower_title = cleaned_title.casefold()
     # Never latch onto our own windows.
-    if "礼貌兔兔" in cleaned_title or "politerabbit" in cleaned_title.casefold():
+    if "礼貌兔兔" in cleaned_title or "politerabbit" in lower_title:
         return False
     override = host_title_override if host_title_override is not None else os.environ.get("POLITE_RABBIT_HOST_TITLE", "")
     if override:
-        return override.casefold() in cleaned_title.casefold()
+        return override.casefold() in lower_title
     proc = _proc_basename(process_name)
+    if proc in BROWSER_PROCESS_NAMES:
+        return False
+    if any(marker in lower_title for marker in BROWSER_TITLE_MARKERS):
+        return False
     if proc == "whatsapp.exe":
         return True
-    if "whatsapp" not in cleaned_title.casefold():
-        return False
-    if proc in ("chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe"):
+    if "whatsapp" not in lower_title:
         return False
     if proc == "applicationframehost.exe":
+        return (not class_name) or class_name in ("ApplicationFrameWindow", "WinUIDesktopWin32WindowClass")
+    return False
+
+
+def is_search_box(node: UIANode, window_rect: Rect) -> bool:
+    """Identify WhatsApp search/filter inputs so hotkeys never paste into them."""
+    aid = (node.automation_id or "").casefold()
+    if aid in KNOWN_SEARCH_IDS or "search" in aid or "filter" in aid:
         return True
-    if class_name in ("ApplicationFrameWindow", "WinUIDesktopWin32WindowClass"):
+    blob = f"{node.name} {node.automation_id} {node.class_name}".casefold()
+    if any(hint in blob for hint in SEARCH_HINTS):
         return True
-    return proc == "" or proc in WHATSAPP_PROCESS_NAMES
+    if node.control_type in (UIA_EDIT, UIA_DOCUMENT) and window_rect.height > 0 and window_rect.width > 0:
+        if node.rect.top < window_rect.top + int(window_rect.height * 0.35):
+            return True
+        if window_rect.width >= 560 and node.rect.right <= window_rect.left + int(window_rect.width * 0.42):
+            return True
+    return False
 
 
 def _node_text(node: UIANode, children_map: dict[int, list[UIANode]]) -> str:
@@ -224,6 +278,8 @@ def _node_text(node: UIANode, children_map: dict[int, list[UIANode]]) -> str:
 
 
 def _looks_like_composer(node: UIANode, window_rect: Rect) -> bool:
+    if is_search_box(node, window_rect):
+        return False
     aid = node.automation_id.casefold()
     if aid in KNOWN_COMPOSER_IDS:
         return True
@@ -232,7 +288,7 @@ def _looks_like_composer(node: UIANode, window_rect: Rect) -> bool:
     blob = f"{node.name} {node.automation_id} {node.class_name}".casefold()
     if any(hint in blob for hint in COMPOSER_HINTS):
         return True
-    # Positional heuristic: bottom 28% of window, reasonably wide, not tiny search box in top-left.
+    # Positional heuristic: bottom 32% of window, reasonably wide, in right chat pane.
     if window_rect.height > 0 and window_rect.width > 0:
         in_bottom = node.rect.top >= window_rect.top + int(window_rect.height * 0.68)
         wide_enough = node.rect.width >= max(120, int(window_rect.width * 0.22))
@@ -242,10 +298,47 @@ def _looks_like_composer(node: UIANode, window_rect: Rect) -> bool:
     return False
 
 
+def _rect_inside_region(rect: Rect, region: Rect) -> bool:
+    """Strict 2D containment test so left-sidebar previews or headers never leak into message pane."""
+    if rect.intersection_height(region) < 8:
+        return False
+    if rect.mid_x < region.left or rect.mid_x > region.right:
+        return False
+    if rect.left < region.left - 8 or rect.right > region.right + 8:
+        return False
+    if rect.mid_y < region.top or rect.mid_y > region.bottom:
+        return False
+    return True
+
+
+def _detect_sidebar_nodes(nodes: list[UIANode], window_rect: Rect) -> list[UIANode]:
+    """Identify left conversation list sidebar containers so their previews are never translated."""
+    result: list[UIANode] = []
+    for node in nodes:
+        if node.is_offscreen:
+            continue
+        aid = node.automation_id.casefold()
+        if aid in KNOWN_SIDEBAR_IDS:
+            result.append(node)
+            continue
+        if (
+            window_rect.width >= 560
+            and node.control_type in (UIA_LIST, UIA_PANE, UIA_GROUP)
+            and node.rect.width >= 80
+            and node.rect.height >= 120
+            and node.rect.right <= window_rect.left + int(window_rect.width * 0.42)
+            and aid not in KNOWN_CONTAINER_IDS
+        ):
+            result.append(node)
+    return result
+
+
 def _find_heuristic_container(
     nodes: list[UIANode],
     children_map: dict[int, list[UIANode]],
     window_rect: Rect,
+    sidebar_indices: set[int],
+    by_index: dict[int, UIANode],
 ) -> tuple[UIANode | None, Rect]:
     """Locate the main chat message list container by geometry and child density."""
     best_node: UIANode | None = None
@@ -256,8 +349,10 @@ def _find_heuristic_container(
             continue
         if node.control_type not in (UIA_LIST, UIA_PANE, UIA_GROUP, UIA_CUSTOM):
             continue
+        if node.index in sidebar_indices or any(_is_descendant_of(node, s, by_index) for s in sidebar_indices):
+            continue
         # Exclude the left-hand chat sidebar when window is wide enough for split view.
-        if window_rect.width >= 640 and node.rect.right <= window_rect.left + int(window_rect.width * 0.42):
+        if window_rect.width >= 560 and node.rect.right <= window_rect.left + int(window_rect.width * 0.42):
             continue
         direct_children = children_map.get(node.index, [])
         list_items = sum(
@@ -325,27 +420,48 @@ def extract_snapshot_from_nodes(
     nodes: list[UIANode],
     walk_ms: float = 0.0,
 ) -> UIASnapshot:
-    """Dual-engine extraction (known AutomationIds + heuristic list bubbles)."""
+    """Dual-engine extraction (known AutomationIds + heuristic list bubbles) with strict region ownership."""
     by_index: dict[int, UIANode] = {node.index: node for node in nodes}
     children_map: dict[int, list[UIANode]] = {}
     for node in nodes:
         if node.parent_index is not None:
             children_map.setdefault(node.parent_index, []).append(node)
 
+    sidebar_nodes = _detect_sidebar_nodes(nodes, window.rect)
+    sidebar_indices = {n.index for n in sidebar_nodes}
+    sidebar_right = max((n.rect.right for n in sidebar_nodes), default=window.rect.left)
+
+    def _in_sidebar(node: UIANode) -> bool:
+        if node.index in sidebar_indices:
+            return True
+        if any(_is_descendant_of(node, sid, by_index) for sid in sidebar_indices):
+            return True
+        if sidebar_nodes and node.rect.left < sidebar_right - 4 and node.rect.mid_x < sidebar_right:
+            return True
+        return False
+
     # 1. Header title
     header_node = next(
-        (n for n in nodes if n.automation_id.casefold() in KNOWN_HEADER_IDS and not n.is_offscreen),
+        (n for n in nodes if n.automation_id.casefold() in KNOWN_HEADER_IDS and not n.is_offscreen and not _in_sidebar(n)),
         None,
     )
     chat_title = _node_text(header_node, children_map) if header_node else ""
 
-    # 2. Composer
+    # 2. Composer (strictly excluding search boxes)
     composer_node = next(
-        (n for n in nodes if n.automation_id.casefold() in KNOWN_COMPOSER_IDS and not n.is_offscreen),
+        (
+            n for n in nodes
+            if n.automation_id.casefold() in KNOWN_COMPOSER_IDS
+            and not n.is_offscreen
+            and not is_search_box(n, window.rect)
+        ),
         None,
     )
     if composer_node is None:
-        composer_node = next((n for n in nodes if not n.is_offscreen and _looks_like_composer(n, window.rect)), None)
+        composer_node = next(
+            (n for n in nodes if not n.is_offscreen and _looks_like_composer(n, window.rect)),
+            None,
+        )
     composer_rect = composer_node.rect if composer_node and composer_node.rect.width > 0 else None
     composer_focused = bool(composer_node.has_focus) if composer_node else False
     composer_text = ""
@@ -353,45 +469,97 @@ def extract_snapshot_from_nodes(
         raw_text = composer_node.value or composer_node.name
         composer_text = meaningful_composer_text(raw_text, placeholder=composer_node.name, description=composer_node.name)
 
-    # 3. Engine 1: Known AutomationId container & bubbles
+    def _is_excluded_chrome(node: UIANode) -> bool:
+        if _in_sidebar(node) or is_search_box(node, window.rect):
+            return True
+        if composer_node is not None and (
+            node.index == composer_node.index or _is_descendant_of(node, composer_node.index, by_index)
+        ):
+            return True
+        if composer_rect is not None and node.rect.top >= composer_rect.top - 2:
+            return True
+        if header_node is not None and (
+            node.index == header_node.index or _is_descendant_of(node, header_node.index, by_index)
+        ):
+            return True
+        if header_node is not None and node.rect.bottom <= header_node.rect.bottom + 2:
+            return True
+        return False
+
+    # 3. Engine 1: Known AutomationId container & bubbles (strict container & 2D region ownership)
     known_container = next(
-        (n for n in nodes if n.automation_id.casefold() in KNOWN_CONTAINER_IDS and not n.is_offscreen),
+        (
+            n for n in nodes
+            if n.automation_id.casefold() in KNOWN_CONTAINER_IDS
+            and not n.is_offscreen
+            and not _in_sidebar(n)
+        ),
         None,
     )
     container_rect = known_container.rect if known_container and known_container.rect.width > 0 else None
+    top_bound = header_node.rect.bottom if header_node is not None else window.rect.top + 36
+    bottom_bound = composer_rect.top - 2 if composer_rect is not None else window.rect.bottom - 12
+    default_left = max(
+        sidebar_right,
+        window.rect.left + (int(window.rect.width * 0.24) if window.rect.width >= 560 else 4),
+    )
+    chat_region = Rect(
+        left=default_left,
+        top=top_bound,
+        right=window.rect.right - 4,
+        bottom=max(top_bound + 40, bottom_bound),
+    )
+
     bubbles: list[UIABubble] = []
     engine_used = "none"
 
-    known_bubble_nodes = [
-        n for n in nodes
-        if not n.is_offscreen
-        and n.rect.width >= 20
-        and n.rect.height >= 12
-        and (
-            n.automation_id.casefold() in KNOWN_BUBBLE_IDS
-            or (
-                known_container is not None
-                and n.control_type == UIA_LIST_ITEM
-                and _is_descendant_of(n, known_container.index, by_index)
-            )
-        )
-    ]
-    for node in known_bubble_nodes:
-        if container_rect is not None and node.rect.intersection_height(container_rect) < 8:
-            continue
-        if composer_node is not None and node.index == composer_node.index:
+    if known_container is not None and container_rect is not None:
+        known_candidates = [
+            n for n in nodes
+            if not n.is_offscreen
+            and n.rect.width >= 20
+            and n.rect.height >= 12
+            and _is_descendant_of(n, known_container.index, by_index)
+            and (n.automation_id.casefold() in KNOWN_BUBBLE_IDS or n.control_type == UIA_LIST_ITEM)
+            and _rect_inside_region(n.rect, container_rect)
+            and not _is_excluded_chrome(n)
+        ]
+    else:
+        known_candidates = [
+            n for n in nodes
+            if not n.is_offscreen
+            and n.rect.width >= 20
+            and n.rect.height >= 12
+            and n.automation_id.casefold() in KNOWN_BUBBLE_IDS
+            and _rect_inside_region(n.rect, chat_region)
+            and not _is_excluded_chrome(n)
+        ]
+
+    selected_known_indices: set[int] = set()
+    for node in sorted(known_candidates, key=lambda n: (n.depth, n.index)):
+        if any(_is_descendant_of(node, idx, by_index) for idx in selected_known_indices):
             continue
         text = _node_text(node, children_map)
         if text:
+            selected_known_indices.add(node.index)
             bubbles.append(UIABubble(text=text, rect=node.rect, engine="known"))
 
     if bubbles:
         engine_used = "known"
     else:
         # 4. Engine 2: Heuristic list & bubble recognition (resilient to WhatsApp UI updates)
-        heur_container, heur_rect = _find_heuristic_container(nodes, children_map, window.rect)
-        if container_rect is None:
-            container_rect = heur_rect
+        heur_container, heur_rect = _find_heuristic_container(
+            nodes, children_map, window.rect, sidebar_indices, by_index
+        )
+        effective_rect = container_rect or heur_rect
+        if sidebar_right > effective_rect.left:
+            effective_rect = Rect(
+                left=sidebar_right,
+                top=effective_rect.top,
+                right=effective_rect.right,
+                bottom=effective_rect.bottom,
+            )
+        container_rect = effective_rect
         candidate_nodes: list[UIANode] = []
         if heur_container is not None:
             direct = [
@@ -400,6 +568,7 @@ def extract_snapshot_from_nodes(
                 and ch.control_type in (UIA_LIST_ITEM, UIA_GROUP, UIA_TEXT, UIA_CUSTOM)
                 and ch.rect.width >= 24
                 and ch.rect.height >= 14
+                and _rect_inside_region(ch.rect, effective_rect)
             ]
             candidate_nodes = direct
         if not candidate_nodes:
@@ -408,22 +577,18 @@ def extract_snapshot_from_nodes(
                 if not n.is_offscreen
                 and n.control_type in (UIA_LIST_ITEM, UIA_TEXT)
                 and n.rect.width >= 24
-                and 14 <= n.rect.height <= max(400, int(container_rect.height * 0.85))
-                and n.rect.intersection_height(container_rect) >= 10
-                and n.rect.mid_x >= container_rect.left
-                and n.rect.mid_x <= container_rect.right
+                and 14 <= n.rect.height <= max(400, int(effective_rect.height * 0.85))
+                and _rect_inside_region(n.rect, effective_rect)
             ]
-        for node in candidate_nodes:
-            if composer_node is not None and (
-                node.index == composer_node.index or _is_descendant_of(node, composer_node.index, by_index)
-            ):
+        selected_heur_indices: set[int] = set()
+        for node in sorted(candidate_nodes, key=lambda n: (n.depth, n.index)):
+            if _is_excluded_chrome(node):
                 continue
-            if composer_rect is not None and node.rect.top >= composer_rect.top - 2:
-                continue
-            if header_node is not None and node.index == header_node.index:
+            if any(_is_descendant_of(node, idx, by_index) for idx in selected_heur_indices):
                 continue
             text = _node_text(node, children_map)
             if text:
+                selected_heur_indices.add(node.index)
                 bubbles.append(UIABubble(text=text, rect=node.rect, engine="heuristic"))
         if bubbles:
             engine_used = "heuristic"
@@ -447,6 +612,20 @@ def extract_snapshot_from_nodes(
     )
 
 
+def _safe_diag_id(raw_id: str) -> str:
+    cleaned = (raw_id or "").strip()
+    if not cleaned:
+        return "-"
+    return cleaned if cleaned.casefold() in SAFE_DIAG_IDS else "custom_id"
+
+
+def _safe_diag_class(raw_cls: str) -> str:
+    cleaned = (raw_cls or "").strip()
+    if not cleaned:
+        return "-"
+    return cleaned if cleaned.casefold() in SAFE_DIAG_CLASSES else "custom_cls"
+
+
 def format_diagnostics_report(
     *,
     window: WindowInfo | None,
@@ -454,9 +633,10 @@ def format_diagnostics_report(
     snapshot: UIASnapshot | None,
     note: str = "",
 ) -> str:
-    """Build a privacy-safe, key-free UIA diagnostic report for troubleshooting."""
+    """Build a privacy-safe, key-free, whitelisted UIA diagnostic report for troubleshooting."""
     lines = [
         "=== PoliteRabbit Windows UIA Diagnostics ===",
+        f"version={__version__}",
         f"timestamp={_dt.datetime.now().isoformat(timespec='seconds')}",
         f"platform={platform.platform()}",
         f"python={sys.version.split()[0]}",
@@ -470,7 +650,7 @@ def format_diagnostics_report(
     lines.extend([
         f"window_hwnd=0x{window.hwnd:X}",
         f"window_process={_proc_basename(window.process_name) or '-'}",
-        f"window_class={window.class_name or '-'}",
+        f"window_class={_safe_diag_class(window.class_name)}",
         f"window_title_summary={redact_summary(window.title)}",
         f"window_rect=({window.rect.left},{window.rect.top},{window.rect.right},{window.rect.bottom}) {window.rect.width}x{window.rect.height}",
         f"window_minimized={window.minimized}",
@@ -491,20 +671,21 @@ def format_diagnostics_report(
     for node in nodes:
         type_counts[node.control_type_name] = type_counts.get(node.control_type_name, 0) + 1
         if node.automation_id:
-            aid_counts[node.automation_id] = aid_counts.get(node.automation_id, 0) + 1
+            safe_aid = _safe_diag_id(node.automation_id)
+            aid_counts[safe_aid] = aid_counts.get(safe_aid, 0) + 1
     lines.append(
         "control_types=" + ",".join(f"{k}:{v}" for k, v in sorted(type_counts.items()))
     )
     lines.append(
         "automation_ids=" + ",".join(f"{k}:{v}" for k, v in sorted(aid_counts.items())[:80])
     )
-    lines.append("--- tree (max 250 nodes, text redacted) ---")
+    lines.append("--- tree (max 250 nodes, text & unknown IDs/classes redacted) ---")
     for node in nodes[:250]:
         indent = "  " * min(node.depth, 16)
         r = node.rect
         lines.append(
-            f"{indent}[{node.index}] {node.control_type_name} id={node.automation_id or '-'} "
-            f"cls={node.class_name or '-'} rect=({r.left},{r.top},{r.width}x{r.height}) "
+            f"{indent}[{node.index}] {node.control_type_name} id={_safe_diag_id(node.automation_id)} "
+            f"cls={_safe_diag_class(node.class_name)} rect=({r.left},{r.top},{r.width}x{r.height}) "
             f"off={int(node.is_offscreen)} foc={int(node.has_focus)} "
             f"name=({redact_summary(node.name)}) val=({redact_summary(node.value)})"
         )
@@ -564,7 +745,7 @@ if IS_WINDOWS:
 
 
 class WindowsUIABackend:
-    """Zero-dependency native Windows UIA COM + Win32 window reader."""
+    """Zero-dependency native Windows UIA COM + Win32 window reader on a dedicated COM thread."""
 
     def __init__(self):
         if not IS_WINDOWS:
@@ -574,9 +755,14 @@ class WindowsUIABackend:
         self._ole32 = ctypes.WinDLL("ole32", use_last_error=True)
         self._oleaut32 = ctypes.WinDLL("oleaut32", use_last_error=True)
         self._setup_win32_signatures()
-        self._com_initialized = False
         self._uia_ptr: ctypes.c_void_p | None = None
         self._walker_ptr: ctypes.c_void_p | None = None
+        self._closed = False
+        self._com_queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._com_thread = threading.Thread(
+            target=self._com_worker_loop, name="PoliteRabbitUIA", daemon=True
+        )
+        self._com_thread.start()
 
     def _setup_win32_signatures(self) -> None:
         from ctypes import wintypes
@@ -607,6 +793,8 @@ class WindowsUIABackend:
 
         self._ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
         self._ole32.CoInitializeEx.restype = ctypes.c_long
+        self._ole32.CoUninitialize.argtypes = []
+        self._ole32.CoUninitialize.restype = None
         self._ole32.CoCreateInstance.argtypes = [
             ctypes.POINTER(_GUID), ctypes.c_void_p, wintypes.DWORD,
             ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p),
@@ -615,14 +803,53 @@ class WindowsUIABackend:
         self._oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
         self._oleaut32.SysFreeString.restype = None
 
-    def _ensure_uia(self) -> bool:
+    def _com_worker_loop(self) -> None:
+        did_coinit = False
+        hr = self._ole32.CoInitializeEx(None, _COINIT_MULTITHREADED)
+        if hr >= 0:
+            did_coinit = True
+        elif hr != -2147417850:  # RPC_E_CHANGED_MODE
+            hr2 = self._ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED)
+            if hr2 >= 0:
+                did_coinit = True
+        try:
+            while True:
+                item = self._com_queue.get()
+                if item is None:
+                    break
+                fn, done, box = item
+                try:
+                    box["value"] = fn()
+                except BaseException as exc:
+                    box["error"] = exc
+                finally:
+                    done.set()
+        finally:
+            _com_release(self._walker_ptr)
+            _com_release(self._uia_ptr)
+            self._walker_ptr = None
+            self._uia_ptr = None
+            if did_coinit:
+                try:
+                    self._ole32.CoUninitialize()
+                except Exception:
+                    pass
+
+    def _run_on_com_thread(self, fn, timeout: float = 5.0):
+        if self._closed or not self._com_thread.is_alive():
+            return None
+        done = threading.Event()
+        box: dict = {}
+        self._com_queue.put((fn, done, box))
+        if not done.wait(timeout=timeout):
+            return None
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
+
+    def _ensure_uia_on_worker(self) -> bool:
         if self._uia_ptr and self._uia_ptr.value and self._walker_ptr and self._walker_ptr.value:
             return True
-        if not self._com_initialized:
-            hr = self._ole32.CoInitializeEx(None, _COINIT_MULTITHREADED)
-            if hr < 0 and hr != -2147417850:  # RPC_E_CHANGED_MODE is fine (already initialized STA)
-                self._ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED)
-            self._com_initialized = True
         uia = ctypes.c_void_p()
         hr = self._ole32.CoCreateInstance(
             ctypes.byref(_CLSID_CUIAutomation),
@@ -645,10 +872,12 @@ class WindowsUIABackend:
         return True
 
     def close(self) -> None:
-        _com_release(self._walker_ptr)
-        _com_release(self._uia_ptr)
-        self._walker_ptr = None
-        self._uia_ptr = None
+        if self._closed:
+            return
+        self._closed = True
+        self._com_queue.put(None)
+        if self._com_thread.is_alive() and threading.current_thread() is not self._com_thread:
+            self._com_thread.join(timeout=2.0)
 
     def foreground_hwnd(self) -> int:
         return int(self._user32.GetForegroundWindow() or 0)
@@ -786,7 +1015,17 @@ class WindowsUIABackend:
         )
 
     def walk_window_nodes(self, hwnd: int, *, max_nodes: int = 1200, max_depth: int = 16) -> tuple[list[UIANode], float]:
-        if not self._ensure_uia():
+        result = self._run_on_com_thread(
+            lambda: self._walk_window_nodes_on_worker(hwnd, max_nodes=max_nodes, max_depth=max_depth)
+        )
+        if result is None:
+            return [], 0.0
+        return result
+
+    def _walk_window_nodes_on_worker(
+        self, hwnd: int, *, max_nodes: int = 1200, max_depth: int = 16
+    ) -> tuple[list[UIANode], float]:
+        if not self._ensure_uia_on_worker():
             return [], 0.0
         start = time.perf_counter()
         root = ctypes.c_void_p()
@@ -814,15 +1053,17 @@ class WindowsUIABackend:
                 return
             child = ctypes.c_void_p()
             if get_first_child(self._walker_ptr, elem, ctypes.byref(child)) >= 0 and child.value:
-                current = child
-                while current and current.value and len(nodes) < max_nodes:
-                    visit(current, depth + 1, my_idx)
-                    nxt = ctypes.c_void_p()
-                    ok = get_next_sibling(self._walker_ptr, current, ctypes.byref(nxt)) >= 0 and bool(nxt.value)
-                    _com_release(current)
-                    current = nxt if ok else None
-                if current and current.value:
-                    _com_release(current)
+                current: ctypes.c_void_p | None = child
+                try:
+                    while current and current.value and len(nodes) < max_nodes:
+                        visit(current, depth + 1, my_idx)
+                        nxt = ctypes.c_void_p()
+                        ok = get_next_sibling(self._walker_ptr, current, ctypes.byref(nxt)) >= 0 and bool(nxt.value)
+                        _com_release(current)
+                        current = nxt if ok else None
+                finally:
+                    if current and current.value:
+                        _com_release(current)
 
         try:
             visit(root, 0, None)
@@ -862,6 +1103,15 @@ class WhatsAppUIAReader:
         if backend is None:
             return None
         return backend.find_whatsapp_window(host_title_override=self.host_title_override)
+
+    def is_composer_focused(self, hwnd: int | None = None) -> bool:
+        """Return True only when the official WhatsApp message composer (not search box) holds focus."""
+        snap = self.snapshot(max_nodes=800)
+        if snap is None or snap.minimized:
+            return False
+        if hwnd is not None and snap.hwnd != hwnd:
+            return False
+        return bool(snap.composer_focused)
 
     def snapshot(self, *, max_nodes: int = 1200) -> UIASnapshot | None:
         backend = self._get_backend()

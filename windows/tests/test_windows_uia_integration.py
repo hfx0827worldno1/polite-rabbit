@@ -22,6 +22,7 @@ from polite_rabbit.autostart import is_autostart_enabled, set_autostart
 from polite_rabbit.cache import PersistentTranslationCache
 from polite_rabbit.companion import CompanionController, monitor_work_area_for_rect
 from polite_rabbit.config import Config
+from polite_rabbit.secret_store import delete_secret, load_secret, save_secret
 from polite_rabbit.translator import Translator
 from polite_rabbit.uia_reader import WhatsAppUIAReader, WindowsUIABackend
 
@@ -126,10 +127,12 @@ class WindowsCrossProcessUIAIntegrationTests(unittest.TestCase):
                 root = tk.Tk()
                 root.withdraw()
 
-                # Wrap reader so foreground check always sees host_hwnd even on headless CI desktop
+                # Wrap reader so foreground check can simulate active vs background deterministically on headless CI
+                fg_box = {"hwnd": self.host_hwnd}
+
                 class ForegroundAwareReader(WhatsAppUIAReader):
                     def foreground_hwnd(self_inner):
-                        return self.host_hwnd
+                        return fg_box["hwnd"]
 
                 live_reader = ForegroundAwareReader(backend=backend, host_title_override=self.HOST_TITLE)
                 controller = CompanionController(
@@ -228,10 +231,22 @@ class WindowsCrossProcessUIAIntegrationTests(unittest.TestCase):
                 diag_path = reader.export_diagnostics(Path(tmp) / "live_diag.txt")
                 diag_text = diag_path.read_text(encoding="utf-8")
                 self.assertIn(f"window_hwnd=0x{self.host_hwnd:X}", diag_text)
+                self.assertIn("version=1.1.0", diag_text)
                 self.assertIn("bubbles_found=", diag_text)
                 self.assertIn("skeleton=", diag_text)
                 self.assertNotIn("griddle sample", diag_text)
                 self.assertNotIn("unit-test-key", diag_text)
+
+                # 8. Real Windows background switch hides all companion chrome with 0 delayed exposure
+                fg_box["hwnd"] = 999999
+                controller.tick_once()
+                controller.mouse_tick()
+                controller.set_capsule_status("success", "已替换")
+                controller.drain_ui_queue()
+                root.update()
+                self.assertFalse(controller.sidebar.visible)
+                self.assertFalse(controller.hover.visible)
+                self.assertFalse(controller.capsule.visible)
             finally:
                 if controller is not None:
                     controller.stop()
@@ -243,14 +258,26 @@ class WindowsCrossProcessUIAIntegrationTests(unittest.TestCase):
 
     def test_windows_autostart_registry_roundtrip(self):
         test_name = f"PoliteRabbitCITest_{os.getpid()}"
+        cmd = '"C:\\PoliteRabbit-Win.exe"'
         try:
-            self.assertFalse(is_autostart_enabled(test_name))
-            self.assertTrue(set_autostart(True, value_name=test_name, command='"C:\\PoliteRabbit-Win.exe"'))
-            self.assertTrue(is_autostart_enabled(test_name))
+            self.assertFalse(is_autostart_enabled(test_name, expected_command=cmd))
+            self.assertTrue(set_autostart(True, value_name=test_name, command=cmd))
+            self.assertTrue(is_autostart_enabled(test_name, expected_command=cmd))
+            self.assertFalse(is_autostart_enabled(test_name, expected_command='"C:\\Other\\PoliteRabbit-Win.exe"'))
             self.assertFalse(set_autostart(False, value_name=test_name))
-            self.assertFalse(is_autostart_enabled(test_name))
+            self.assertFalse(is_autostart_enabled(test_name, expected_command=cmd))
         finally:
             set_autostart(False, value_name=test_name)
+
+    def test_windows_credential_manager_roundtrip(self):
+        ref = f"PoliteRabbit:ci_test:{os.getpid()}"
+        try:
+            save_secret(ref, "ci-wincred-secret-value")
+            self.assertEqual(load_secret(ref), "ci-wincred-secret-value")
+            delete_secret(ref)
+            self.assertEqual(load_secret(ref), "")
+        finally:
+            delete_secret(ref)
 
 
 if __name__ == "__main__":

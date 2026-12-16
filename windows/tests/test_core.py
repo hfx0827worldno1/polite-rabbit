@@ -104,6 +104,10 @@ class HotkeyPolicyTests(unittest.TestCase):
 
     def test_scope_switch(self):
         self.assertTrue(scope_allows("whatsapp", "WhatsApp"))
+        self.assertTrue(scope_allows("whatsapp", "WhatsApp", process_name=r"C:\Program Files\WindowsApps\WhatsApp.exe"))
+        self.assertFalse(scope_allows("whatsapp", "WhatsApp - Google Chrome"))
+        self.assertFalse(scope_allows("whatsapp", "WhatsApp", process_name="chrome.exe"))
+        self.assertFalse(scope_allows("whatsapp", "WhatsApp", process_name="<unknown>"))
         self.assertFalse(scope_allows("whatsapp", "记事本"))
         self.assertTrue(scope_allows("global", "记事本"))
 
@@ -237,7 +241,8 @@ class CacheAndConfigTests(unittest.TestCase):
             loaded = load_config(path)
             self.assertEqual(loaded, custom)
             stored = json.loads(path.read_text(encoding="utf-8"))
-            self.assertEqual(stored["api_key"], "unit-test-key")
+            self.assertNotIn("api_key", stored)
+            self.assertTrue(stored["api_key_ref"])
             self.assertEqual(stored["scope"], "global")
             self.assertEqual(stored["prompt_zh_to_en"], "keep zh")
 

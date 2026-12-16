@@ -1,8 +1,8 @@
 """Windows adapter. Imports stay safe without Windows or desktop dependencies.
 
-Clipboard formats are snapshotted in memory, never on disk. Bitmap handles and
-other formats that cannot be locked are skipped so a leftover screenshot does
-not block the hotkey.
+Clipboard formats are snapshotted in memory, never on disk. Oversized images or
+unconvertible bitmap/file formats abort hotkey clipboard mutations before touching
+the user's clipboard so screenshots are never lost.
 """
 from __future__ import annotations
 
@@ -12,14 +12,31 @@ import threading
 import time
 from contextlib import contextmanager
 from ctypes import wintypes
+from dataclasses import dataclass
 
 from .translator import should_trigger
+from .uia_reader import BROWSER_TITLE_MARKERS, is_whatsapp_window
 
 IS_WINDOWS = sys.platform == "win32"
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
-def scope_allows(scope: str, title: str) -> bool:
-    return scope == "global" or (scope == "whatsapp" and "whatsapp" in title.casefold())
+def scope_allows(scope: str, title: str, process_name: str = "", class_name: str = "") -> bool:
+    if scope == "global":
+        return True
+    if scope != "whatsapp":
+        return False
+    cleaned = (title or "").strip()
+    if not cleaned:
+        return False
+    lower = cleaned.casefold()
+    if "礼貌兔兔" in cleaned or "politerabbit" in lower:
+        return False
+    if any(marker in lower for marker in BROWSER_TITLE_MARKERS):
+        return False
+    if process_name:
+        return is_whatsapp_window(cleaned, process_name, class_name=class_name)
+    return "whatsapp" in lower
 
 
 class AutomationCancelled(Exception):
@@ -34,19 +51,65 @@ def is_copyable_clipboard_format(format_id: int) -> bool:
     return format_id in MEMORY_CLIPBOARD_FORMATS or format_id >= 0xC000
 
 
-def collect_clipboard_snapshot(items):
-    """Keep lockable memory formats. Skip bitmaps, empty handles, and oversized items."""
-    result = []
+@dataclass(frozen=True)
+class ClipboardBackup:
+    sequence: int
+    items: list[tuple[int, bytes]]
+    had_content: bool
+    complete: bool
+    skipped_formats: tuple[int, ...] = ()
+
+
+def build_clipboard_backup(items, sequence: int = 0) -> ClipboardBackup:
+    """Capture copyable formats and flag incomplete backups when images/files cannot be safely preserved."""
+    had_content = bool(items)
+    result: list[tuple[int, bytes]] = []
+    skipped: list[int] = []
     total = 0
+    saw_bitmap = False
+    dib_captured = False
+    incomplete = False
+
     for format_id, data in items:
-        if not is_copyable_clipboard_format(format_id) or not data:
+        if format_id == 2:
+            saw_bitmap = True
+            continue
+        if not is_copyable_clipboard_format(format_id):
+            skipped.append(format_id)
+            if format_id in (3, 9, 14):  # Metafile / Palette graphics handles
+                incomplete = True
+            continue
+        if not data:
+            skipped.append(format_id)
+            if format_id in (8, 15, 17) or format_id >= 0xC000:
+                incomplete = True
             continue
         size = len(data)
-        if size <= 0 or total + size > MAX_CLIPBOARD_BYTES:
+        if size <= 0 or size > MAX_CLIPBOARD_BYTES or total + size > MAX_CLIPBOARD_BYTES:
+            skipped.append(format_id)
+            incomplete = True
             continue
         total += size
         result.append((format_id, data))
-    return result
+        if format_id in (8, 17):
+            dib_captured = True
+
+    if saw_bitmap and not dib_captured:
+        skipped.append(2)
+        incomplete = True
+
+    return ClipboardBackup(
+        sequence=sequence,
+        items=result,
+        had_content=had_content,
+        complete=not incomplete,
+        skipped_formats=tuple(skipped),
+    )
+
+
+def collect_clipboard_snapshot(items):
+    """Keep lockable memory formats. Skip bitmaps, empty handles, and oversized items."""
+    return build_clipboard_backup(items).items
 
 
 class NativeWindows:
@@ -59,6 +122,8 @@ class NativeWindows:
         signatures = {
             "GetForegroundWindow": ([], wintypes.HWND),
             "GetWindowTextW": ([wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+            "GetClassNameW": ([wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+            "GetWindowThreadProcessId": ([wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
             "GetAsyncKeyState": ([ctypes.c_int], ctypes.c_short),
             "GetClipboardSequenceNumber": ([], wintypes.DWORD),
             "OpenClipboard": ([wintypes.HWND], wintypes.BOOL),
@@ -82,15 +147,44 @@ class NativeWindows:
             ("GlobalUnlock", [wintypes.HGLOBAL], wintypes.BOOL),
             ("GlobalAlloc", [wintypes.UINT, ctypes.c_size_t], wintypes.HGLOBAL),
             ("GlobalFree", [wintypes.HGLOBAL], wintypes.HGLOBAL),
+            ("OpenProcess", [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
+            ("CloseHandle", [wintypes.HANDLE], wintypes.BOOL),
+            ("QueryFullProcessImageNameW", [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
         ):
             function = getattr(self.kernel, name)
             function.argtypes, function.restype = args, result
+
+    def _process_name_for_hwnd(self, handle) -> str:
+        if not handle:
+            return "<unknown>"
+        pid = wintypes.DWORD(0)
+        self.user.GetWindowThreadProcessId(handle, ctypes.byref(pid))
+        if not pid.value:
+            return "<unknown>"
+        proc = self.kernel.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+        if not proc:
+            return "<unknown>"
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(len(buf))
+            if self.kernel.QueryFullProcessImageNameW(proc, 0, buf, ctypes.byref(size)):
+                return buf.value or "<unknown>"
+            return "<unknown>"
+        finally:
+            self.kernel.CloseHandle(proc)
 
     def foreground(self):
         handle = self.user.GetForegroundWindow()
         title = ctypes.create_unicode_buffer(1024)
         self.user.GetWindowTextW(handle, title, len(title))
         return handle, title.value
+
+    def foreground_details(self):
+        handle, title = self.foreground()
+        cls_buf = ctypes.create_unicode_buffer(256)
+        if handle:
+            self.user.GetClassNameW(handle, cls_buf, len(cls_buf))
+        return handle, title, self._process_name_for_hwnd(handle), cls_buf.value
 
     def down(self, vk):
         return bool(self.user.GetAsyncKeyState(vk) & 0x8000)
@@ -119,10 +213,10 @@ class NativeWindows:
                 self.user.CloseClipboard()
             self.user.DestroyWindow(owner)
 
-    def snapshot(self):
+    def snapshot(self) -> ClipboardBackup:
         items = []
         has_bitmap = False
-        has_dib = False
+        dib_captured = False
         with self.opened_clipboard():
             sequence = self.sequence()
             format_id = 0
@@ -135,8 +229,6 @@ class NativeWindows:
                     break
                 if format_id == 2:
                     has_bitmap = True
-                if format_id in (8, 17):
-                    has_dib = True
                 if not is_copyable_clipboard_format(format_id):
                     items.append((format_id, None))
                     continue
@@ -150,26 +242,45 @@ class NativeWindows:
                     items.append((format_id, None))
                     continue
                 try:
-                    items.append((format_id, ctypes.string_at(pointer, size)))
+                    raw_bytes = ctypes.string_at(pointer, size)
+                    items.append((format_id, raw_bytes))
+                    if format_id in (8, 17) and raw_bytes:
+                        dib_captured = True
                 finally:
                     self.kernel.GlobalUnlock(handle)
-            # If the clipboard only holds a GDI CF_BITMAP (2), ask Windows to synthesize
-            # a lockable CF_DIB (8) copy so screenshots survive clipboard restoration intact.
-            if has_bitmap and not has_dib:
-                dib_handle = self.user.GetClipboardData(8)
-                dib_size = self.kernel.GlobalSize(dib_handle) if dib_handle else 0
-                if dib_handle and 0 < dib_size <= MAX_CLIPBOARD_BYTES:
-                    pointer = self.kernel.GlobalLock(dib_handle)
-                    if pointer:
-                        try:
-                            items.append((8, ctypes.string_at(pointer, dib_size)))
-                        finally:
-                            self.kernel.GlobalUnlock(dib_handle)
-        return sequence, collect_clipboard_snapshot(items)
+            # If the clipboard holds a GDI CF_BITMAP (2) without an already-captured DIB,
+            # ask Windows to synthesize a lockable CF_DIB (8) or CF_DIBV5 (17) copy.
+            if has_bitmap and not dib_captured:
+                for synth_fmt in (8, 17):
+                    dib_handle = self.user.GetClipboardData(synth_fmt)
+                    dib_size = self.kernel.GlobalSize(dib_handle) if dib_handle else 0
+                    if dib_handle and 0 < dib_size <= MAX_CLIPBOARD_BYTES:
+                        pointer = self.kernel.GlobalLock(dib_handle)
+                        if pointer:
+                            try:
+                                raw_bytes = ctypes.string_at(pointer, dib_size)
+                                if raw_bytes:
+                                    items.append((synth_fmt, raw_bytes))
+                                    dib_captured = True
+                                    break
+                            finally:
+                                self.kernel.GlobalUnlock(dib_handle)
+        return build_clipboard_backup(items, sequence=sequence)
 
     def restore(self, snapshot, expected_sequence):
-        """Restore only if another app/user has not replaced our temporary data."""
-        if not snapshot:
+        """Restore only if backup is safe and another app/user has not replaced our temporary data."""
+        if isinstance(snapshot, ClipboardBackup):
+            if not snapshot.complete:
+                return False
+            if snapshot.had_content and not snapshot.items:
+                return False
+            items = snapshot.items
+            originally_empty = not snapshot.had_content
+        else:
+            items = list(snapshot) if snapshot else []
+            originally_empty = not items
+
+        if originally_empty:
             with self.opened_clipboard():
                 if self.sequence() != expected_sequence:
                     return False
@@ -178,7 +289,7 @@ class NativeWindows:
             return True
         allocated = []
         try:
-            for format_id, data in snapshot:
+            for format_id, data in items:
                 handle = self.kernel.GlobalAlloc(2, len(data))  # GMEM_MOVEABLE
                 if not handle:
                     raise AutomationCancelled("剪贴板还原内存不足。")
@@ -206,14 +317,28 @@ class NativeWindows:
                     self.kernel.GlobalFree(handle)
 
 
+def _coerce_backup(raw) -> ClipboardBackup:
+    if isinstance(raw, ClipboardBackup):
+        return raw
+    sequence, items = raw
+    return ClipboardBackup(
+        sequence=sequence,
+        items=list(items),
+        had_content=bool(items),
+        complete=True,
+    )
+
+
 class HotkeyService:
     def __init__(self, get_config, translator, on_result, on_error, *,
-                 on_status=None, native=None, clipboard=None, controller=None, keyboard=None):
+                 on_status=None, composer_checker=None,
+                 native=None, clipboard=None, controller=None, keyboard=None):
         self.get_config = get_config
         self.translator = translator
         self.on_result = on_result
         self.on_error = on_error
         self.on_status = on_status
+        self.composer_checker = composer_checker
         self.native = native
         self.clipboard = clipboard
         self.controller = controller
@@ -230,6 +355,12 @@ class HotkeyService:
                 self.on_status(state, message)
             except Exception:
                 pass
+
+    def _foreground_info(self) -> tuple[int, str, str, str]:
+        if hasattr(self.native, "foreground_details"):
+            return self.native.foreground_details()
+        handle, title = self.native.foreground()
+        return handle, title, "", ""
 
     def start(self):
         if not IS_WINDOWS:
@@ -273,8 +404,8 @@ class HotkeyService:
         if not down or self._stopped.is_set():
             return True
         config = self.get_config()
-        handle, title = self.native.foreground()
-        if not scope_allows(config.scope, title):
+        handle, title, proc, cls = self._foreground_info()
+        if not scope_allows(config.scope, title, process_name=proc, class_name=cls):
             return True
         alt = self.native.down(0x12)
         modified = any(self.native.down(v) for v in (0x10, 0x11, 0x5B, 0x5C))
@@ -293,27 +424,35 @@ class HotkeyService:
             self.listener.suppress_event()
         return True
 
-    def _guard(self, handle, config, revision=None):
-        current, title = self.native.foreground()
+    def _guard(self, handle, config, revision=None, *, require_composer: bool = False):
+        current, title, proc, cls = self._foreground_info()
         if (self._stopped.is_set() or current != handle or config != self.get_config() or
-                not scope_allows(config.scope, title) or
+                not scope_allows(config.scope, title, process_name=proc, class_name=cls) or
                 (revision is not None and revision != self._physical_events)):
             raise AutomationCancelled("窗口、输入或设置已变化，已取消自动替换；请重新触发。")
+        if require_composer and config.scope == "whatsapp" and self.composer_checker is not None:
+            if not self.composer_checker(handle):
+                raise AutomationCancelled("当前焦点不在 WhatsApp 消息输入框，已取消自动替换。")
 
     def _chord(self, key):
         with self.controller.pressed(self.keyboard.Key.ctrl):
             self.controller.press(key)
             self.controller.release(key)
 
-    def _copy(self, handle, config, select_all):
-        self._guard(handle, config)
-        sequence, snapshot = self.native.snapshot()
+    def _copy(self, handle, config, select_all, *, require_composer: bool = False):
+        self._guard(handle, config, require_composer=require_composer)
+        raw_snap = self.native.snapshot()
+        backup = _coerce_backup(raw_snap)
+        if not backup.complete:
+            raise AutomationCancelled("剪贴板包含大图或暂无法完整备份的截图，已取消本次热键以防丢失原图。")
+        sequence = backup.sequence
+        restore_arg = backup if isinstance(raw_snap, ClipboardBackup) else backup.items
         copied_sequence = None
         try:
             if select_all:
                 self._chord("a")
                 time.sleep(0.04)
-            self._guard(handle, config)
+            self._guard(handle, config, require_composer=require_composer)
             self._chord("c")
             for _ in range(60):
                 if self.native.sequence() != sequence:
@@ -322,31 +461,39 @@ class HotkeyService:
                 time.sleep(0.01)
             if copied_sequence is None:
                 return ""
-            self._guard(handle, config)
+            self._guard(handle, config, require_composer=require_composer)
             value = self.clipboard.paste()
             if self.native.sequence() != copied_sequence:
                 raise AutomationCancelled("剪贴板已被其他操作改变，已取消。")
             return value
         finally:
             if copied_sequence is not None:
-                self.native.restore(snapshot, copied_sequence)
+                self.native.restore(restore_arg, copied_sequence)
 
-    def _paste(self, value, handle, config, revision):
-        self._guard(handle, config, revision)
-        _, snapshot = self.native.snapshot()
+    def _paste(self, value, handle, config, revision, *, require_composer: bool = False):
+        self._guard(handle, config, revision, require_composer=require_composer)
+        raw_snap = self.native.snapshot()
+        backup = _coerce_backup(raw_snap)
+        if not backup.complete:
+            raise AutomationCancelled("剪贴板包含大图或暂无法完整备份的截图，已取消粘贴以防丢失原图。")
+        restore_arg = backup if isinstance(raw_snap, ClipboardBackup) else backup.items
         sequence = None
         try:
             self.clipboard.copy(value)
             sequence = self.native.sequence()
-            self._guard(handle, config, revision)
+            self._guard(handle, config, revision, require_composer=require_composer)
+            if self.native.sequence() != sequence or self.clipboard.paste() != value:
+                sequence = None
+                raise AutomationCancelled("粘贴前剪贴板已被其他程序修改，已取消粘贴。")
             self._chord("v")  # NEVER inject Enter, even for Alt+Enter.
             # Give the target desktop editor time to consume clipboard data before restoring.
             time.sleep(0.35)
         finally:
             if sequence is not None:
-                self.native.restore(snapshot, sequence)
+                self.native.restore(restore_arg, sequence)
 
     def _run(self, action, handle, vk, config):
+        require_composer = action != "read"
         try:
             # Wait for physical Alt/trigger release; otherwise Ctrl+C becomes Alt+Ctrl+C.
             deadline = time.monotonic() + 2
@@ -354,10 +501,10 @@ class HotkeyService:
                 if time.monotonic() > deadline or self._stopped.is_set():
                     raise AutomationCancelled("请松开热键后再试。")
                 time.sleep(0.01)
-            self._guard(handle, config)
-            text = self._copy(handle, config, action != "read")
+            self._guard(handle, config, require_composer=require_composer)
+            text = self._copy(handle, config, action != "read", require_composer=require_composer)
             if action != "read" and not should_trigger(text, config.hotkey):
-                self._guard(handle, config)
+                self._guard(handle, config, require_composer=require_composer)
                 if action == "tab":
                     # Ctrl+A was a probe: collapse the probe selection, then forward Tab.
                     self.controller.tap(self.keyboard.Key.right)
@@ -373,12 +520,12 @@ class HotkeyService:
                 self._guard(handle, config)
                 self.on_result(result, text)
                 return
-            self._guard(handle, config, revision)
-            current = self._copy(handle, config, True)
-            self._guard(handle, config, revision)
+            self._guard(handle, config, revision, require_composer=True)
+            current = self._copy(handle, config, True, require_composer=True)
+            self._guard(handle, config, revision, require_composer=True)
             if current != text:
                 raise AutomationCancelled("输入框内容已变化，已取消自动替换。")
-            self._paste(result, handle, config, revision)
+            self._paste(result, handle, config, revision, require_composer=True)
             self._emit_status("success", "已替换为美式英文 · 回车发送 / Ctrl+Z 撤回")
         except Exception as error:
             from .gemini_client import GeminiError

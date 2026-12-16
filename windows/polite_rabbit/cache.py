@@ -28,7 +28,11 @@ def make_cache_key(direction: str, source: str, model: str, prompt: str) -> str:
 
 
 class PersistentTranslationCache:
-    """Thread-safe SQLite WAL LRU cache so the same sentence is translated once permanently."""
+    """Thread-safe SQLite WAL LRU cache within configured capacity (default 10,000 entries).
+
+    Privacy minimization: stores SHA-256 key and translated output without persisting
+    full raw source message text in plaintext.
+    """
 
     def __init__(self, db_path: Path | str | None = None, capacity: int = 10_000):
         if capacity < 1:
@@ -79,6 +83,7 @@ class PersistentTranslationCache:
 
     def store(self, key: str, source: str, result: str, direction: str, model: str) -> None:
         now_ms = int(time.time() * 1000)
+        source_digest = hashlib.sha256(normalize_cache_text(source).encode("utf-8")).hexdigest()[:16]
         with self._lock:
             self._conn.execute(
                 """
@@ -88,7 +93,7 @@ class PersistentTranslationCache:
                   translated_text = excluded.translated_text,
                   last_access = excluded.last_access;
                 """,
-                (key, normalize_cache_text(source), result, direction, model, now_ms),
+                (key, f"sha256:{source_digest}", result, direction, model, now_ms),
             )
             self._evict_if_needed()
             self._conn.commit()

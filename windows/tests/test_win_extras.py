@@ -21,7 +21,12 @@ from polite_rabbit.app import (
 )
 from polite_rabbit.config import apply_tone, load_config
 from polite_rabbit.speech import is_speaking, local_speak, playback_cancelled, speak, stop_speaking
-from polite_rabbit.win_hook import HotkeyService, collect_clipboard_snapshot
+from polite_rabbit.win_hook import (
+    ClipboardBackup,
+    HotkeyService,
+    build_clipboard_backup,
+    collect_clipboard_snapshot,
+)
 
 
 class _Keys:
@@ -48,13 +53,21 @@ class _Native:
         return self.sequence_no
 
     def snapshot(self):
-        return self.sequence_no, collect_clipboard_snapshot(self.items)
+        return build_clipboard_backup(self.items, sequence=self.sequence_no)
 
     def restore(self, snapshot, expected):
-        self.restores.append((list(snapshot), expected))
+        if isinstance(snapshot, ClipboardBackup):
+            if not snapshot.complete or (snapshot.had_content and not snapshot.items):
+                return False
+            items = list(snapshot.items)
+            empty = not snapshot.had_content
+        else:
+            items = list(snapshot)
+            empty = not items
+        self.restores.append((items, expected))
         if self.sequence() != expected:
             return False
-        if not snapshot:
+        if empty:
             self.cleared = True
         return True
 
@@ -125,23 +138,29 @@ class ClipboardHotkeyTests(unittest.TestCase):
         huge = b"x" * (32 * 1024 * 1024 + 1)
         self.assertEqual(collect_clipboard_snapshot([(13, huge), (13, b"ok")]), [(13, b"ok")])
 
-    def test_hotkeys_run_when_clipboard_holds_a_screenshot(self):
-        mixed = [(2, None), (13, "hi".encode("utf-16-le") + b"\x00\x00")]
-        image_only = [(2, None)]
-        for items in (mixed, image_only):
-            native, bag = _run(items, "Hello there", "read")
-            self.assertEqual(bag.get("errors", []), [])
-            self.assertEqual(bag.get("calls"), [("Hello there", "en-zh")])
-            self.assertEqual(bag.get("results"), [("All good", "Hello there")])
-            native, bag = _run(items, "你好", "rewrite")
-            self.assertEqual(bag.get("errors", []), [])
-            self.assertEqual(bag.get("calls"), [("你好", "zh-en")])
-            self.assertNotIn("results", bag)
-            if items is image_only:
-                self.assertTrue(native.cleared)
-            else:
-                self.assertFalse(native.cleared)
-                self.assertTrue(any(snapshot and snapshot[0][0] == 13 for snapshot, _expected in native.restores))
+    def test_hotkeys_protect_unbacked_screenshot_and_restore_dib_screenshot(self):
+        # 1. Convertible DIB screenshot + text: completes cleanly and restores both DIB & text.
+        dib_mixed = [(2, None), (8, b"dib-image-payload"), (13, "hi".encode("utf-16-le") + b"\x00\x00")]
+        native, bag = _run(dib_mixed, "Hello there", "read")
+        self.assertEqual(bag.get("errors", []), [])
+        self.assertEqual(bag.get("calls"), [("Hello there", "en-zh")])
+        self.assertEqual(bag.get("results"), [("All good", "Hello there")])
+        self.assertFalse(native.cleared)
+        self.assertTrue(any(any(fmt == 8 for fmt, _ in snap) for snap, _exp in native.restores))
+
+        native, bag = _run(dib_mixed, "你好", "rewrite")
+        self.assertEqual(bag.get("errors", []), [])
+        self.assertEqual(bag.get("calls"), [("你好", "zh-en")])
+        self.assertFalse(native.cleared)
+        self.assertTrue(any(any(fmt == 8 for fmt, _ in snap) for snap, _exp in native.restores))
+
+        # 2. Unconvertible bitmap-only or mixed without DIB: abort before touching clipboard (0 screenshot loss).
+        for unsafe_items in ([(2, None)], [(2, None), (13, "hi".encode("utf-16-le") + b"\x00\x00")]):
+            native, bag = _run(unsafe_items, "你好", "rewrite")
+            self.assertEqual(bag.get("calls", []), [])
+            self.assertTrue(bag.get("errors"))
+            self.assertFalse(native.cleared)
+            self.assertEqual(native.restores, [])
 
 
 class PopupGeometryTests(unittest.TestCase):
@@ -198,9 +217,8 @@ class AppStateTests(unittest.TestCase):
         self.assertFalse(self.config_file.exists())
         latest = apply_tone(self.state.get(), "support")
         self.state.replace(latest)
-        app.root.after.assert_called_once()
-        delay, callback = app.root.after.call_args.args
-        self.assertEqual(delay, 0)
+        app._post_ui.assert_called_once()
+        (callback,) = app._post_ui.call_args.args
         callback()
 
         self.assertEqual(load_config(), replace(latest, api_key="unit-verified-key", model="unit-verified-model"))
@@ -251,20 +269,17 @@ class SpeechControlTests(unittest.TestCase):
         self.assertFalse(is_speaking())
 
     def test_windows_powershell_is_created_without_a_console(self):
-        folder = Path(__file__).resolve().parent / "_tmp_say"
-        shutil.rmtree(folder, ignore_errors=True)
-        folder.mkdir()
-        target = folder / "say.txt"
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "say.txt"
 
-        def fake_mkstemp(suffix=".txt"):
-            fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_TRUNC)
-            return fd, str(target)
+            def fake_mkstemp(suffix=".txt"):
+                fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_TRUNC)
+                return fd, str(target)
 
-        proc = unittest.mock.Mock()
-        proc.poll.return_value = 0
-        proc.returncode = 0
-        proc.wait.return_value = 0
-        try:
+            proc = unittest.mock.Mock()
+            proc.poll.return_value = 0
+            proc.returncode = 0
+            proc.wait.return_value = 0
             with patch("polite_rabbit.speech.sys.platform", "win32"), \
                     patch("tempfile.mkstemp", fake_mkstemp), \
                     patch("polite_rabbit.speech.subprocess.Popen", return_value=proc) as popen:
@@ -272,8 +287,6 @@ class SpeechControlTests(unittest.TestCase):
             flags = popen.call_args.kwargs["creationflags"]
             self.assertEqual(flags & 0x08000000, 0x08000000)
             self.assertEqual(popen.call_args.args[0][0], "powershell")
-        finally:
-            shutil.rmtree(folder, ignore_errors=True)
 
 
 class IconTests(unittest.TestCase):

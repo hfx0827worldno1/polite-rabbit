@@ -1,3 +1,3 @@
-"""礼貌兔兔：核心模块可在非 Windows 平台独立测试。"""
+"""Polite Rabbit Windows desktop companion."""
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

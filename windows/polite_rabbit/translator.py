@@ -4,10 +4,16 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict
+from typing import Callable
 
 from .cache import PersistentTranslationCache, make_cache_key
 from .config import Config, resolve_zh_prompt
 from .gemini_client import GeminiClient
+
+
+class TranslationCancelled(Exception):
+    """Raised when a queued translation is cancelled before reaching the API."""
+    pass
 
 
 def contains_chinese(text: str) -> bool:
@@ -78,14 +84,28 @@ class Translator:
         self._throttle_seconds = max(0.0, float(throttle_seconds))
         self._inflight_lock = threading.Lock()
         self._inflight: dict[str, _InflightSlot] = {}
+        self.persistent_cache_error: str = ""
 
-    def translate(self, text: str, config: Config, direction: str | None = None) -> str:
+    @staticmethod
+    def _check_cancel(should_cancel: Callable[[], bool] | None) -> None:
+        if should_cancel is not None and should_cancel():
+            raise TranslationCancelled("翻译已取消。")
+
+    def translate(
+        self,
+        text: str,
+        config: Config,
+        direction: str | None = None,
+        *,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> str:
         text = text.strip()
         if not text:
             return ""
         direction = direction or ("zh-en" if contains_chinese(text) else "en-zh")
         if direction not in ("zh-en", "en-zh"):
             raise ValueError("翻译方向不正确。")
+        self._check_cancel(should_cancel)
         prompt = resolve_zh_prompt(config) if direction == "zh-en" else config.prompt_en_to_zh
         mem_key = (config.model, prompt, direction, text)
         disk_key = make_cache_key(direction, text, config.model, prompt)
@@ -95,51 +115,60 @@ class Translator:
             return cached
 
         # In-flight deduplication: concurrent callers for the same sentence share one API request.
-        with self._inflight_lock:
-            existing = self._inflight.get(disk_key)
-            if existing is None:
-                slot = _InflightSlot()
-                self._inflight[disk_key] = slot
-                leader = True
-            else:
-                slot = existing
-                leader = False
+        while True:
+            self._check_cancel(should_cancel)
+            with self._inflight_lock:
+                existing = self._inflight.get(disk_key)
+                if existing is None:
+                    slot = _InflightSlot()
+                    self._inflight[disk_key] = slot
+                    leader = True
+                else:
+                    slot = existing
+                    leader = False
 
-        if not leader:
-            slot.event.wait()
-            if slot.error is not None:
-                raise slot.error
-            return slot.result or ""
+            if not leader:
+                while not slot.event.wait(timeout=0.05):
+                    self._check_cancel(should_cancel)
+                if slot.error is not None:
+                    if isinstance(slot.error, TranslationCancelled):
+                        # Leader was cancelled; if we are still active, retry leadership.
+                        self._check_cancel(should_cancel)
+                        continue
+                    raise slot.error
+                return slot.result or ""
 
-        try:
-            cached = self._lookup_caches(mem_key, disk_key)
-            if cached is not None:
-                slot.result = cached
-                return cached
-            with self._gate:
+            try:
+                self._check_cancel(should_cancel)
                 cached = self._lookup_caches(mem_key, disk_key)
                 if cached is not None:
                     slot.result = cached
                     return cached
-                value = self.client.send(
-                    api_key=config.api_key,
-                    model=config.model,
-                    system_prompt=prompt,
-                    text=text,
-                )
-                self._store_caches(mem_key, disk_key, text, value, direction, config.model)
-                if self._throttle_seconds > 0:
-                    time.sleep(self._throttle_seconds)
-            slot.result = value
-            return value
-        except BaseException as error:
-            slot.error = error
-            raise
-        finally:
-            slot.event.set()
-            with self._inflight_lock:
-                if self._inflight.get(disk_key) is slot:
-                    del self._inflight[disk_key]
+                with self._gate:
+                    self._check_cancel(should_cancel)
+                    cached = self._lookup_caches(mem_key, disk_key)
+                    if cached is not None:
+                        slot.result = cached
+                        return cached
+                    value = self.client.send(
+                        api_key=config.api_key,
+                        model=config.model,
+                        system_prompt=prompt,
+                        text=text,
+                    )
+                    self._store_caches(mem_key, disk_key, text, value, direction, config.model)
+                    if self._throttle_seconds > 0 and not (should_cancel is not None and should_cancel()):
+                        time.sleep(self._throttle_seconds)
+                slot.result = value
+                return value
+            except BaseException as error:
+                slot.error = error
+                raise
+            finally:
+                slot.event.set()
+                with self._inflight_lock:
+                    if self._inflight.get(disk_key) is slot:
+                        del self._inflight[disk_key]
 
     def _lookup_caches(self, mem_key, disk_key: str) -> str | None:
         if self.cache is not None:
@@ -149,7 +178,9 @@ class Translator:
         if self.persistent_cache is not None:
             try:
                 value = self.persistent_cache.lookup(disk_key)
-            except Exception:
+                self.persistent_cache_error = ""
+            except Exception as error:
+                self.persistent_cache_error = f"本地译文缓存读取异常：{error}"
                 value = None
             if value is not None:
                 if self.cache is not None:
@@ -163,5 +194,6 @@ class Translator:
         if self.persistent_cache is not None:
             try:
                 self.persistent_cache.store(disk_key, source, value, direction, model)
-            except Exception:
-                pass
+                self.persistent_cache_error = ""
+            except Exception as error:
+                self.persistent_cache_error = f"本地译文缓存写入异常：{error}"

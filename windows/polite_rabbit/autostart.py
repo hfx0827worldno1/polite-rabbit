@@ -27,19 +27,31 @@ def build_startup_command(
     return f'"{exe}" "{script}"'
 
 
-def is_autostart_enabled(value_name: str = APP_VALUE_NAME) -> bool:
+def _normalize_command(cmd: str) -> str:
+    return " ".join((cmd or "").strip().split()).casefold()
+
+
+def read_autostart_command(value_name: str = APP_VALUE_NAME) -> str:
     if sys.platform != "win32":
-        return False
+        return ""
     try:
         import winreg
 
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_READ) as key:
             value, _ = winreg.QueryValueEx(key, value_name)
-            return bool(str(value).strip())
-    except FileNotFoundError:
+            return str(value).strip()
+    except (FileNotFoundError, OSError):
+        return ""
+
+
+def is_autostart_enabled(value_name: str = APP_VALUE_NAME, *, expected_command: str | None = None) -> bool:
+    if sys.platform != "win32":
         return False
-    except OSError:
+    stored = read_autostart_command(value_name)
+    if not stored:
         return False
+    expected = expected_command if expected_command is not None else build_startup_command()
+    return _normalize_command(stored) == _normalize_command(expected)
 
 
 def set_autostart(enabled: bool, value_name: str = APP_VALUE_NAME, command: str | None = None) -> bool:
@@ -48,11 +60,11 @@ def set_autostart(enabled: bool, value_name: str = APP_VALUE_NAME, command: str 
         return False
     import winreg
 
+    cmd = command or build_startup_command()
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH) as key:
         if enabled:
-            cmd = command or build_startup_command()
             winreg.SetValueEx(key, value_name, 0, winreg.REG_SZ, cmd)
-            return True
+            return is_autostart_enabled(value_name, expected_command=cmd)
         try:
             winreg.DeleteValue(key, value_name)
         except FileNotFoundError:

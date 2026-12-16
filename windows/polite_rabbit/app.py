@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import queue
 import sys
 import threading
 import tkinter as tk
@@ -10,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from tkinter import ttk
 
+from . import __version__
 from .autostart import is_autostart_enabled, set_autostart
 from .cache import PersistentTranslationCache
 from .companion import CompanionController
@@ -23,7 +25,9 @@ from .config import (
     Config,
     apply_tone,
     config_from_form,
+    has_legacy_plaintext_key,
     load_config,
+    migrate_legacy_plaintext_key,
     save_config,
 )
 from .gemini_client import GeminiClient, GeminiError
@@ -45,11 +49,20 @@ class AppState:
     def __init__(self):
         self._lock = threading.Lock()
         self.boot_error = ""
+        self.boot_notice = ""
         try:
             config = load_config()
         except ValueError as error:
             config = Config()
             self.boot_error = str(error)
+        else:
+            if has_legacy_plaintext_key():
+                try:
+                    migrated = migrate_legacy_plaintext_key()
+                    if migrated:
+                        self.boot_notice = "已自动将旧版明文 API Key 安全迁移至系统凭据管理器。"
+                except OSError:
+                    self.boot_notice = "系统凭据管理器暂不可用，旧配置已原样保留。"
         self._config = config
 
     def get(self) -> Config:
@@ -104,20 +117,23 @@ def _enable_dpi_awareness() -> None:
 
 
 def acquire_single_instance() -> bool:
-    """Windows 下只允许一个进程抢键盘钩子。其他系统直接放行。"""
+    """Windows 下只允许一个进程抢键盘钩子。创建失败或已存在均阻止启动。"""
     global _MUTEX_HANDLE
     if sys.platform != "win32":
         return True
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
     kernel.CreateMutexW.restype = wintypes.HANDLE
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+    user32.MessageBoxW.restype = ctypes.c_int
     ctypes.set_last_error(0)
     handle = kernel.CreateMutexW(None, False, "Local\\PoliteRabbitWinSingleton")
+    if not handle:
+        user32.MessageBoxW(None, "无法创建单实例锁，请关闭冲突实例或稍后重试。", "礼貌兔兔", 0x00000010)
+        return False
     _MUTEX_HANDLE = handle
     if ctypes.get_last_error() == 183:
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
-        user32.MessageBoxW.restype = ctypes.c_int
         user32.MessageBoxW(None, "礼貌兔兔已经在后台运行啦，请看右下角托盘图标", "礼貌兔兔", 0x00000040)
         return False
     return True
@@ -227,10 +243,12 @@ class RabbitApp:
         self.root = root
         self.state = AppState()
         self.persistent_cache: PersistentTranslationCache | None = None
+        self.cache_degraded_reason: str = ""
         try:
             self.persistent_cache = PersistentTranslationCache()
-        except Exception:
+        except Exception as error:
             self.persistent_cache = None
+            self.cache_degraded_reason = f"本地译文缓存不可用（已降级仅内存）：{error}"
         self.client = GeminiClient()
         self.translator = Translator(
             client=self.client,
@@ -238,6 +256,9 @@ class RabbitApp:
             throttle_seconds=0.35,
         )
         self.reader = reader or WhatsAppUIAReader()
+        self._ui_queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._closing = threading.Event()
+        self._ui_queue_job = None
         self.companion = CompanionController(
             root,
             get_config=self.state.get,
@@ -247,6 +268,7 @@ class RabbitApp:
             on_copy=self.copy_text,
             on_speak=self.speak_background,
             reader=self.reader,
+            cache_status_provider=self._cache_status_text,
         )
         self.hotkeys: HotkeyService | None = None
         self.icon = None
@@ -255,9 +277,72 @@ class RabbitApp:
         self.status_var = tk.StringVar()
         self._speak_button = None
         self._speak_token = None
-        root.title("礼貌兔兔")
+        root.title(f"礼貌兔兔 v{__version__}")
         _apply_window_icon(root)
         root.protocol("WM_DELETE_WINDOW", self.quit)
+        self._schedule_ui_queue(40)
+
+    def _post_ui(self, fn) -> None:
+        """Thread-safe delivery to the Tk main thread without calling root.after() off-thread."""
+        if self._closing.is_set():
+            return
+        self._ui_queue.put(fn)
+
+    def drain_ui_queue(self) -> int:
+        if self._closing.is_set():
+            return 0
+        processed = 0
+        while not self._closing.is_set():
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            processed += 1
+            try:
+                fn()
+            except Exception:
+                pass
+        return processed
+
+    def _schedule_ui_queue(self, delay_ms: int) -> None:
+        if self._closing.is_set():
+            return
+        try:
+            self._ui_queue_job = self.root.after(delay_ms, self._ui_queue_step)
+        except Exception:
+            self._ui_queue_job = None
+
+    def _ui_queue_step(self) -> None:
+        self._ui_queue_job = None
+        if self._closing.is_set():
+            return
+        self.drain_ui_queue()
+        self._schedule_ui_queue(40)
+
+    def _cache_status_text(self) -> str:
+        return self.cache_degraded_reason or self.translator.persistent_cache_error
+
+    def retry_persistent_cache(self) -> bool:
+        try:
+            if self.persistent_cache is not None:
+                try:
+                    self.persistent_cache.close()
+                except Exception:
+                    pass
+            cache = PersistentTranslationCache()
+            _ = cache.count()
+        except Exception as error:
+            self.persistent_cache = None
+            self.translator.persistent_cache = None
+            self.cache_degraded_reason = f"本地译文缓存不可用（已降级仅内存）：{error}"
+            self.status_var.set("重试连接缓存失败，请检查目录权限")
+            return False
+        self.persistent_cache = cache
+        self.translator.persistent_cache = cache
+        self.translator.persistent_cache_error = ""
+        self.cache_degraded_reason = ""
+        self.status_var.set("本机译文缓存已恢复连接")
+        return True
 
     def _update_config_safe(self, config: Config) -> None:
         try:
@@ -281,6 +366,7 @@ class RabbitApp:
             self.show_translation,
             self.show_error,
             on_status=self.companion.set_capsule_status,
+            composer_checker=self.reader.is_composer_focused,
         )
         if not service.start():
             return False
@@ -346,7 +432,7 @@ class RabbitApp:
                 note = f"诊断日志已导出：\n{path}"
             except Exception as error:
                 note = f"导出诊断日志失败：{error}"
-            self.root.after(0, lambda: self._on_diagnostics_exported(note))
+            self._post_ui(lambda: self._on_diagnostics_exported(note))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -358,10 +444,10 @@ class RabbitApp:
         import pystray
 
         return pystray.Menu(
-            pystray.MenuItem("设置…", lambda icon, item: self.root.after(0, self.open_settings)),
+            pystray.MenuItem("设置…", lambda icon, item: self._post_ui(self.open_settings)),
             pystray.MenuItem(
                 "暂停伴读",
-                lambda icon, item: self.root.after(0, self.toggle_pause),
+                lambda icon, item: self._post_ui(self.toggle_pause),
                 checked=lambda item: self.state.get().paused,
             ),
             pystray.Menu.SEPARATOR,
@@ -370,13 +456,13 @@ class RabbitApp:
                 pystray.Menu(
                     pystray.MenuItem(
                         "右侧伴读栏",
-                        lambda icon, item: self.root.after(0, lambda: self.set_display_mode("sidebar")),
+                        lambda icon, item: self._post_ui(lambda: self.set_display_mode("sidebar")),
                         radio=True,
                         checked=lambda item: self.state.get().display_mode == "sidebar",
                     ),
                     pystray.MenuItem(
                         "鼠标悬停浮窗",
-                        lambda icon, item: self.root.after(0, lambda: self.set_display_mode("hover")),
+                        lambda icon, item: self._post_ui(lambda: self.set_display_mode("hover")),
                         radio=True,
                         checked=lambda item: self.state.get().display_mode == "hover",
                     ),
@@ -387,13 +473,13 @@ class RabbitApp:
                 pystray.Menu(
                     pystray.MenuItem(
                         "仅翻译对方",
-                        lambda icon, item: self.root.after(0, lambda: self.set_read_scope("incoming_only")),
+                        lambda icon, item: self._post_ui(lambda: self.set_read_scope("incoming_only")),
                         radio=True,
                         checked=lambda item: self.state.get().read_scope == "incoming_only",
                     ),
                     pystray.MenuItem(
                         "双向翻译",
-                        lambda icon, item: self.root.after(0, lambda: self.set_read_scope("both")),
+                        lambda icon, item: self._post_ui(lambda: self.set_read_scope("both")),
                         radio=True,
                         checked=lambda item: self.state.get().read_scope == "both",
                     ),
@@ -404,19 +490,19 @@ class RabbitApp:
                 pystray.Menu(
                     pystray.MenuItem(
                         TONE_LABELS["california"],
-                        lambda icon, item: self.root.after(0, lambda: self._apply_tone("california")),
+                        lambda icon, item: self._post_ui(lambda: self._apply_tone("california")),
                         radio=True,
                         checked=lambda item: self.state.get().tone == "california",
                     ),
                     pystray.MenuItem(
                         TONE_LABELS["business"],
-                        lambda icon, item: self.root.after(0, lambda: self._apply_tone("business")),
+                        lambda icon, item: self._post_ui(lambda: self._apply_tone("business")),
                         radio=True,
                         checked=lambda item: self.state.get().tone == "business",
                     ),
                     pystray.MenuItem(
                         TONE_LABELS["support"],
-                        lambda icon, item: self.root.after(0, lambda: self._apply_tone("support")),
+                        lambda icon, item: self._post_ui(lambda: self._apply_tone("support")),
                         radio=True,
                         checked=lambda item: self.state.get().tone == "support",
                     ),
@@ -425,15 +511,15 @@ class RabbitApp:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 "开机自动启动",
-                lambda icon, item: self.root.after(0, self.toggle_autostart),
+                lambda icon, item: self._post_ui(self.toggle_autostart),
                 checked=lambda item: is_autostart_enabled() if IS_WINDOWS else self.state.get().launch_at_login,
             ),
             pystray.MenuItem(
                 "导出控件树诊断日志",
-                lambda icon, item: self.root.after(0, self.export_diagnostics),
+                lambda icon, item: self._post_ui(self.export_diagnostics),
             ),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("退出 礼貌兔兔", lambda icon, item: self.root.after(0, self.quit)),
+            pystray.MenuItem("退出 礼貌兔兔", lambda icon, item: self._post_ui(self.quit)),
         )
 
     def start_tray(self) -> bool:
@@ -457,7 +543,7 @@ class RabbitApp:
             return
         config = self.state.get()
         window = tk.Toplevel(self.root)
-        window.title("礼貌兔兔设置")
+        window.title(f"礼貌兔兔 v{__version__} 设置")
         window.geometry("600x820")
         window.minsize(500, 660)
         _apply_window_icon(window)
@@ -566,18 +652,35 @@ class RabbitApp:
 
         cache_row = ttk.Frame(sys_box)
         cache_row.pack(anchor="w", pady=(4, 0))
-        cache_count = self.persistent_cache.count() if self.persistent_cache else 0
-        cache_label = ttk.Label(cache_row, text=f"本机永久译文缓存：{cache_count} 条")
+
+        def _cache_label_text() -> str:
+            err = self._cache_status_text()
+            if err or self.persistent_cache is None:
+                return "本机译文缓存：已降级（仅内存）"
+            try:
+                return f"本机译文缓存：{self.persistent_cache.count()} 条"
+            except Exception:
+                return "本机译文缓存：读取异常"
+
+        cache_label = ttk.Label(cache_row, text=_cache_label_text())
         cache_label.pack(side="left")
 
         def clear_cache():
             if self.persistent_cache:
-                self.persistent_cache.clear()
+                try:
+                    self.persistent_cache.clear()
+                except Exception as error:
+                    self.cache_degraded_reason = f"本地译文缓存清空异常：{error}"
             self.translator.cache.clear()
-            cache_label.configure(text="本机永久译文缓存：0 条")
+            cache_label.configure(text=_cache_label_text())
             self.status_var.set("已清空本机译文缓存")
 
+        def retry_cache():
+            self.retry_persistent_cache()
+            cache_label.configure(text=_cache_label_text())
+
         ttk.Button(cache_row, text="清空缓存", command=clear_cache).pack(side="left", padx=(8, 0))
+        ttk.Button(cache_row, text="重试连接缓存", command=retry_cache).pack(side="left", padx=(8, 0))
         ttk.Button(cache_row, text="导出控件树诊断日志", command=self.export_diagnostics).pack(side="left", padx=(8, 0))
 
         ttk.Button(
@@ -590,10 +693,14 @@ class RabbitApp:
         ).grid(row=11, column=1, sticky="w", pady=8)
         ttk.Label(
             frame,
-            text="划词翻译是 Alt+Q。贴靠官方 WhatsApp 窗外只读伴读，替换只走 Ctrl+A/C/V，绝不自动回车。",
+            text=f"v{__version__} · API Key 安全存于系统凭据管理器 · 划词翻译 Alt+Q · 绝不自动回车发送。",
         ).grid(row=12, column=0, columnspan=2, sticky="w")
         if self.state.boot_error:
             self.status_var.set(self.state.boot_error)
+        elif self._cache_status_text():
+            self.status_var.set(self._cache_status_text())
+        elif self.state.boot_notice:
+            self.status_var.set(self.state.boot_notice)
 
     def _use_settings_tone(self, tone, key_var, model_var, tone_var, zh_box):
         current = self.state.get()
@@ -617,8 +724,8 @@ class RabbitApp:
     def _apply_tone(self, tone: str):
         try:
             self.state.replace(apply_tone(self.state.get(), tone))
-        except ValueError as error:
-            self.status_var.set(str(error))
+        except (ValueError, OSError) as error:
+            self.status_var.set(str(error) if isinstance(error, ValueError) else "配置保存失败")
             return
         self.status_var.set(f"已切换为{TONE_LABELS.get(tone, tone)}")
         self._refresh_tray()
@@ -641,8 +748,8 @@ class RabbitApp:
             if read_scope in READ_SCOPES:
                 config = replace(config, read_scope=read_scope)
             self.state.replace(config)
-        except ValueError as error:
-            self.status_var.set(str(error))
+        except (ValueError, OSError) as error:
+            self.status_var.set(str(error) if isinstance(error, ValueError) else "配置保存失败，请检查权限或凭据管理器")
             return
         self.companion.refresh_settings()
         self._refresh_tray()
@@ -676,17 +783,17 @@ class RabbitApp:
             except Exception:
                 note = "连接失败，请检查网络和 Key。"
             else:
-                self.root.after(0, save_verified_key)
+                self._post_ui(save_verified_key)
                 return
-            self.root.after(0, lambda: self.status_var.set(note))
+            self._post_ui(lambda: self.status_var.set(note))
 
         threading.Thread(target=work, daemon=True).start()
 
     def show_translation(self, text: str, source: str = ""):
-        self.root.after(0, lambda: self._popup(text, source))
+        self._post_ui(lambda: self._popup(text, source))
 
     def show_error(self, text: str):
-        self.root.after(0, lambda: self._popup(text))
+        self._post_ui(lambda: self._popup(text))
 
     def _popup(self, text: str, source: str = ""):
         if self.popup is not None and self.popup.winfo_exists():
@@ -734,8 +841,8 @@ class RabbitApp:
             updated = apply_tone(self.state.get(), tone)
             try:
                 self.state.replace(updated)
-            except ValueError as error:
-                self.status_var.set(str(error))
+            except (ValueError, OSError) as error:
+                self.status_var.set(str(error) if isinstance(error, ValueError) else "配置保存失败")
                 return
             paint_tones()
             if not source or not contains_chinese(source):
@@ -754,7 +861,7 @@ class RabbitApp:
                     label.configure(text=result)
                     copy_text["value"] = result
 
-                self.root.after(0, apply_result)
+                self._post_ui(apply_result)
 
             threading.Thread(target=work, daemon=True).start()
 
@@ -811,7 +918,7 @@ class RabbitApp:
                 if note not in ("ok", "fallback", "stopped", "正在朗读"):
                     self.status_var.set(note)
 
-            self.root.after(0, finish)
+            self._post_ui(finish)
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -837,6 +944,13 @@ class RabbitApp:
         popup.destroy()
 
     def quit(self):
+        self._closing.set()
+        if self._ui_queue_job is not None:
+            try:
+                self.root.after_cancel(self._ui_queue_job)
+            except Exception:
+                pass
+            self._ui_queue_job = None
         stop_speaking()
         self.companion.stop()
         if self.hotkeys is not None:
